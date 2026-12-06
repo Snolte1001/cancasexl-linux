@@ -11,7 +11,9 @@ VERSION=$(sed -n 's/^PACKAGE_VERSION="\([0-9][0-9.]*\)"$/\1/p' "$KERNEL_DIR/dkms
 MODULE_VERSION=$(sed -n 's/^MODULE_VERSION("\([0-9][0-9.]*\)");$/\1/p' "$KERNEL_DIR/cancasexl.c")
 [[ $MODULE_VERSION == "$VERSION" ]] ||
     die 'MODULE_VERSION and PACKAGE_VERSION differ; refusing installation.'
-SOURCE="/usr/src/cancasexl-$VERSION"
+SOURCE_ROOT=/usr/src
+DKMS_TREE=/var/lib/dkms/cancasexl
+SOURCE="$SOURCE_ROOT/cancasexl-$VERSION"
 [[ $EUID == 0 ]] || die 'Please run with sudo.'
 command -v dkms >/dev/null || die 'Install DKMS first: sudo apt install dkms.'
 [[ -f $DEST/.cancasexl-managed && ! -L $DEST ]] || die 'Run install-autostart.sh first.'
@@ -41,7 +43,7 @@ fi
 if ! grep -qxF "$VERSION" "$DEST/dkms-versions" 2>/dev/null; then
     printf '%s\n' "$VERSION" >> "$DEST/dkms-versions"
 fi
-if [[ ! -e /var/lib/dkms/cancasexl/$VERSION/source ]]; then
+if [[ ! -e $DKMS_TREE/$VERSION/source ]]; then
     dkms add -m cancasexl -v "$VERSION"
 fi
 # Build before changing installed modules. DKMS backs up a pre-existing manual
@@ -49,6 +51,20 @@ fi
 dkms build -m cancasexl -v "$VERSION" -k "$(uname -r)"
 dkms install -m cancasexl -v "$VERSION" -k "$(uname -r)" --force
 depmod -a "$(uname -r)"
+# Remove older versions recorded by this installer: DKMS would otherwise rebuild
+# every registered version after a kernel update. This runs only after the new
+# version is installed. Versions and source trees not recorded here stay.
+while IFS= read -r old; do
+    [[ $old =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $old != "$VERSION" ]] || continue
+    if [[ -d $DKMS_TREE/$old ]]; then
+        dkms remove -m cancasexl -v "$old" --all
+    fi
+    old_source="$SOURCE_ROOT/cancasexl-$old"
+    if [[ -d $old_source && ! -L $old_source && -f $old_source/.cancasexl-managed ]]; then
+        rm -rf -- "$old_source"
+    fi
+done < "$DEST/dkms-versions"
+printf '%s\n' "$VERSION" > "$DEST/dkms-versions"
 [[ $(modinfo -F version cancasexl) == "$VERSION" ]] || die 'Installed module version does not match.'
 [[ $(modinfo -F vermagic cancasexl) == "$(uname -r) "* ]] || die 'Installed module does not match the kernel.'
 dkms status -m cancasexl -v "$VERSION" -k "$(uname -r)"

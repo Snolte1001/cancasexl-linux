@@ -39,6 +39,18 @@ python3 tools/rtr_loadtest.py --interfaces can123456_1 can123456_2 \
 The script checks standard/extended identifiers, data/RTR flags, DLC and data payloads.
 The requested rate is a target; consult achieved rates in the generated report.
 
+## Bit timing and listen-only
+
+Connect both Vector channels and two channels of a different CAN adapter (`can0`, `can1`) to one
+terminated bus with nothing else on it. The script sets all four interfaces itself, sends at
+5 kbit/s to 1 Mbit/s, also without an acknowledging node, and leaves the interfaces DOWN:
+
+```sh
+sudo python3 tools/bittiming_listen_test.py --dut can123456_1 can123456_2 --peer can0 can1
+```
+
+`--only rates,timings,load,listen` selects sections, `--count` the frames per direction of the load section.
+
 Other test modules expose `--help`: `kernel_errors`, `kernel_filters`, and `kernel_diagnose`.
 Error tests deliberately interrupt communication and require the wiring described in their options.
 Python transport/bridge modules are included as dependencies of the test tools, not as a replacement for the kernel driver.

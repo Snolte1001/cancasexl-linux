@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Experimental runtime-only CANcase XL driver, firmware 8.7.16.
  * USB protocol derived from this project's validated Python implementation.
- * Bus-off restart requires hardware validation; no FD or silent mode yet.
+ * Classical CAN only: the hardware has no CAN FD.
  */
 #include <linux/module.h>
 #include <linux/usb.h>
@@ -177,7 +177,16 @@ static void diagnostic_summary(struct xl_chan *c)
           c->diagnostic_untracked);
 }
 
-static const u32 rates[] = {125000, 250000, 500000, 1000000};
+/* SJA1000 limits. The oscillator runs at 16 MHz, one time quantum is
+ * 2 * BRP / 16 MHz, so the CAN core calculates with 8 MHz. */
+#define XL_CAN_CLOCK 8000000
+static const struct can_bittiming_const xl_bittiming_const = {
+ .name = "cancasexl",
+ .tseg1_min = 1, .tseg1_max = 16,
+ .tseg2_min = 1, .tseg2_max = 8,
+ .sjw_max = 4,
+ .brp_min = 1, .brp_max = 64, .brp_inc = 1,
+};
 
 static int command(struct xl *x, unsigned int len, unsigned int expected)
 {
@@ -224,24 +233,29 @@ static int filter(struct xl *x, unsigned int ch, bool on)
  standard_bitmap(x->cmd + 10, std_filter[ch], on);
  return command(x, 267, 6);
 }
+/* Opcode 0x1d: bit rate, TSEG1, TSEG2, SJW, number of samples. The firmware
+ * derives the prescaler from the bit rate and the segment sum.
+ * Opcode 0x1c: output mode, 1 = normal, 2 = transmitter off: no acknowledge
+ * and no transmission. The firmware refuses 0 and 3.
+ */
 static int start_hw(struct xl_chan *c)
 {
  struct xl *x = c->xl;
- u32 rate = c->can.bittiming.bitrate;
+ const struct can_bittiming *bt = &c->can.bittiming;
  int ret = simple(x, 0x23, c->index, 12);
  if (ret) return ret;
  ret = filter(x, c->index, true);
  if (ret) return ret;
  setup_cmd(x, 0x1d, c->index);
- put_unaligned_le32(rate, x->cmd + 4);
- put_unaligned_le32(rate == 500000 ? 4 : 5, x->cmd + 8);
- put_unaligned_le32(rate == 500000 ? 3 : 2, x->cmd + 12);
- put_unaligned_le32(rate == 500000 ? 1 : 2, x->cmd + 16);
+ put_unaligned_le32(bt->bitrate, x->cmd + 4);
+ put_unaligned_le32(bt->prop_seg + bt->phase_seg1, x->cmd + 8);
+ put_unaligned_le32(bt->phase_seg2, x->cmd + 12);
+ put_unaligned_le32(bt->sjw, x->cmd + 16);
  put_unaligned_le32(1, x->cmd + 20);
  ret = command(x, 24, 6);
  if (ret) return ret;
  setup_cmd(x, 0x1c, c->index);
- put_unaligned_le32(1, x->cmd + 4);
+ put_unaligned_le32(c->can.ctrlmode & CAN_CTRLMODE_LISTENONLY ? 2 : 1, x->cmd + 4);
  ret = command(x, 8, 6);
  if (ret) return ret;
  return simple(x, 0x18, c->index, 4);
@@ -822,6 +836,11 @@ static netdev_tx_t xl_xmit(struct sk_buff *skb, struct net_device *net)
 {
  struct xl_chan *c = netdev_priv(net);
  if (can_dropped_invalid_skb(net, skb)) return NETDEV_TX_OK;
+ /* A listening channel never transmits. */
+ if (c->can.ctrlmode & CAN_CTRLMODE_LISTENONLY) {
+  dev_kfree_skb_any(skb); net->stats.tx_dropped++;
+  return NETDEV_TX_OK;
+ }
  spin_lock(&c->txlock);
  if (READ_ONCE(c->xl->dead) || READ_ONCE(c->xl->fault)) {
   spin_unlock(&c->txlock); dev_kfree_skb_any(skb); net->stats.tx_dropped++;
@@ -1145,9 +1164,11 @@ static int xl_probe(struct usb_interface *intf, const struct usb_device_id *id)
   spin_lock_init(&c->berr_lock);
   c->can.do_get_berr_counter = xl_get_berr_counter;
   c->can.do_set_mode = xl_set_mode;
-  c->can.ctrlmode_supported = CAN_CTRLMODE_CC_LEN8_DLC;
+  c->can.ctrlmode_supported = CAN_CTRLMODE_CC_LEN8_DLC | CAN_CTRLMODE_LISTENONLY;
   c->can.state = CAN_STATE_STOPPED;
-  c->can.bitrate_const = rates; c->can.bitrate_const_cnt = ARRAY_SIZE(rates);
+  c->can.clock.freq = XL_CAN_CLOCK;
+  c->can.bittiming_const = &xl_bittiming_const;
+  c->can.bitrate_max = 1000000;
   net->ethtool_ops = &xl_ethtool_ops;
   net->netdev_ops = &xl_ops; net->flags |= IFF_ECHO;
   /* Largest uint32 serial produces a 15-character name, within IFNAMSIZ. */
@@ -1206,5 +1227,5 @@ static struct usb_driver xl_driver = {
 module_usb_driver(xl_driver);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Experimental CANcase XL runtime-only SocketCAN driver");
-MODULE_VERSION("0.1.22");
+MODULE_VERSION("0.1.23");
 

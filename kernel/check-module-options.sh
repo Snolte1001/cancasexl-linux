@@ -6,7 +6,7 @@ config=$(modprobe --showconfig) || {
     exit 1
 }
 declare -A seen=() expected=(
-    [isolate_can_errors]=0 [diagnose_channel]=0 [managed_handoff]=1
+    [isolate_can_errors]=0 [diagnose_channel]=0
 )
 bad=0
 while IFS= read -r line; do
@@ -20,7 +20,7 @@ while IFS= read -r line; do
         value=${token#*=}
         [[ $key =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || { bad=1; continue; }
         case "$key" in
-            isolate_can_errors|managed_handoff|fast_poll)
+            isolate_can_errors|fast_poll)
                 case "${value,,}" in
                     1|y|yes|true) value=1 ;;
                     0|n|no|false) value=0 ;;

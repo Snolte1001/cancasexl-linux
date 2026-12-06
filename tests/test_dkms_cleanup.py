@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-CURRENT = "0.1.23"
+CURRENT = "0.2.0"
 
 
 class Cleanup(unittest.TestCase):

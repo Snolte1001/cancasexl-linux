@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 CHECK = Path(__file__).resolve().parents[1] / 'kernel/check-module-options.sh'
-BASE = 'options cancasexl isolate_can_errors=0 diagnose_channel=0 managed_handoff=1\n'
+BASE = 'options cancasexl isolate_can_errors=0 diagnose_channel=0\n'
 
 class ModuleOptionTests(unittest.TestCase):
     def run_check(self, config, status=0):
@@ -22,7 +22,7 @@ class ModuleOptionTests(unittest.TestCase):
         self.assertEqual(self.run_check(BASE).returncode, 0)
 
     def test_identical_duplicates_and_boolean_aliases(self):
-        self.assertEqual(self.run_check(BASE+'options cancasexl isolate_can_errors=N managed_handoff=Y\n').returncode, 0)
+        self.assertEqual(self.run_check(BASE+'options cancasexl isolate_can_errors=N diagnose_channel=0\n').returncode, 0)
 
     def test_conflicts_in_either_order(self):
         override='options cancasexl isolate_can_errors=1\n'
@@ -32,7 +32,7 @@ class ModuleOptionTests(unittest.TestCase):
             self.assertIn('Conflicting cancasexl option isolate_can_errors',r.stderr)
 
     def test_other_managed_options(self):
-        for value in ('diagnose_channel=1','managed_handoff=N'):
+        for value in ("diagnose_channel=1", "diagnose_channel=2"):
             self.assertNotEqual(self.run_check(BASE+'options cancasexl '+value+'\n').returncode,0)
 
     def test_missing_and_failed_query(self):

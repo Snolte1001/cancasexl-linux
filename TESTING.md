@@ -51,6 +51,26 @@ sudo python3 tools/bittiming_listen_test.py --dut can123456_1 can123456_2 --peer
 
 `--only rates,timings,load,listen` selects sections, `--count` the frames per direction of the load section.
 
+## Firmware loading and driver life cycle
+
+Same bus as above; one channel of the other adapter is sufficient. Unplug other CANcase XL devices.
+The script removes and loads the module, unbinds and binds the driver, resets the device on USB and
+offers an altered, a truncated and no firmware image. For the missing image it renames the installed
+image and renames it back. With `--replug` it also asks to unplug and replug the device:
+
+```sh
+sudo python3 tools/device_test.py --dut can123456_1 can123456_2 --peer can0 --replug
+```
+
+`--module kernel/cancasexl.ko --image kernel/firmware/cancasexl-8.7.16.bin` tests a build that is
+not installed: the module is loaded with `insmod`, the image is offered through the search path of
+the firmware loader (`/sys/module/firmware_class/parameters/path`), which the script restores.
+`--only reload,unbind,rmmod,reset,image,replug` selects sections.
+
+`tools/usb_probe.c` is the usbfs tool the measurements for 0.2.0 were taken with (firmware state,
+USB reset, pipelined transmission, boot code download). Release the driver from the device before
+using it; `cc -O2 -o usb_probe tools/usb_probe.c` builds it, without arguments it prints its commands.
+
 Other test modules expose `--help`: `kernel_errors`, `kernel_filters`, and `kernel_diagnose`.
 Error tests deliberately interrupt communication and require the wiring described in their options.
 Python transport/bridge modules are included as dependencies of the test tools, not as a replacement for the kernel driver.

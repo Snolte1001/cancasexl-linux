@@ -119,3 +119,17 @@ Hardware validation sequence:
 
 Keep logs and captures outside the repository. Main remains at validated 0.1.18
 until these hardware checks pass and promotion is requested.
+
+## Refused settings (0.2.0)
+
+A firmware command has three outcomes: accepted, refused by the firmware with
+a complete answer, and USB or protocol error. Up to 0.1.23 a refusal counted
+as a transport fault and stopped both channels until the device was replugged.
+From 0.2.0 a refusal during channel start or restart stops only that channel
+again and returns `Invalid argument`; the device stays usable. USB and
+protocol errors keep the device-wide fault handling. The kernel log names the
+refused command: `command op=0x.. field=. refused by the firmware`.
+
+This path is covered by synthetic tests only (`tests/test_restart.py`,
+`tests/test_firmware_load.py`). It was not provoked on the device: the CAN core
+refuses settings outside the controller limits before they reach the firmware.

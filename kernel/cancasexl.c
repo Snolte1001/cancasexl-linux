@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Experimental runtime-only CANcase XL driver, firmware 8.7.16.
+/* Experimental CANcase XL driver, firmware 8.7.16.
  * USB protocol derived from this project's validated Python implementation.
  * Classical CAN only: the hardware has no CAN FD.
+ *
+ * The device starts in boot code and keeps its firmware in RAM. The probe
+ * loads the image with request_firmware() when the boot code answers.
  */
 #include <linux/module.h>
 #include <linux/usb.h>
+#include <linux/firmware.h>
 #include <linux/kthread.h>
 #include <linux/mutex.h>
 #include <linux/can/dev.h>
@@ -22,10 +26,26 @@
 #else
 #include <asm/unaligned.h>
 #endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+#include <crypto/sha2.h>
+#else
+#include <crypto/sha.h>
+#endif
 
 #include "license_decode.h"
 
 #define RX_SIZE 65536
+/* RAM image of firmware 8.7.16, taken from vcasexl.sys by the installer. */
+#define XL_FIRMWARE "cancasexl/cancasexl-8.7.16.bin"
+#define XL_FIRMWARE_SIZE 145738
+#define XL_FIRMWARE_BASE 0x15000
+#define XL_FIRMWARE_CHUNK 1265
+MODULE_FIRMWARE(XL_FIRMWARE);
+static const u8 xl_firmware_sha256[32] = {
+ 0x52, 0xf4, 0x48, 0xab, 0x74, 0x0b, 0xd1, 0xf3, 0x28, 0xcf, 0xcd, 0x4c, 0xaf, 0xbc, 0x14, 0x23,
+ 0x15, 0xb9, 0x38, 0xa0, 0xab, 0x3c, 0xcd, 0x96, 0x8b, 0x06, 0xf8, 0x66, 0x0a, 0x5a, 0xba, 0x9b,
+};
+enum { XL_RUNTIME, XL_BOOTCODE };
 struct xl;
 #define DIAG_VARIANTS 32
 #define DIAG_STATES 256
@@ -69,29 +89,6 @@ struct xl {
 };
 /* A/B comparison: false restores the 0.1.3 idle delay policy. */
 static bool fast_poll = true;
-/* Managed firmware handoff: one exact USB enumeration may probe once.
- * Existing devices remain bound while another loader owns its USB interface.
- * Manual insmod retains the historical runtime-only workflow by default. */
-static bool managed_handoff;
-module_param(managed_handoff, bool, 0444);
-MODULE_PARM_DESC(managed_handoff, "Require a one-shot bind_target after firmware preparation");
-static char bind_target[32] = "none";
-module_param_string(bind_target, bind_target, sizeof(bind_target), 0600);
-MODULE_PARM_DESC(bind_target, "One-shot USB bus:address allowed to probe (managed handoff only)");
-
-static bool handoff_allowed(struct usb_device *usb)
-{
- char target[32];
- bool allowed;
- if (!managed_handoff) return true;
- snprintf(target, sizeof(target), "%u:%u", usb->bus->busnum, usb->devnum);
- kernel_param_lock(THIS_MODULE);
- allowed = !strcmp(target, bind_target);
- if (allowed) strscpy(bind_target, "none", sizeof(bind_target));
- kernel_param_unlock(THIS_MODULE);
- return allowed;
-}
-
 module_param(fast_poll, bool, 0444);
 MODULE_PARM_DESC(fast_poll, "Avoid idle sleep while TX awaits a hardware receipt (default true)");
 
@@ -188,6 +185,11 @@ static const struct can_bittiming_const xl_bittiming_const = {
  .brp_min = 1, .brp_max = 64, .brp_inc = 1,
 };
 
+/* Three results. 0: the firmware accepted the command. -EBADE: the firmware
+ * answered this command with a status other than 0; the reply stays in
+ * x->reply and the device is not faulted. Any other negative value: USB or
+ * protocol error, the device is faulted.
+ */
 static int command(struct xl *x, unsigned int len, unsigned int expected)
 {
  int ret, actual = 0;
@@ -201,8 +203,13 @@ static int command(struct xl *x, unsigned int len, unsigned int expected)
   phase = "reply";
   actual = 0;
   ret = usb_bulk_msg(x->usb, usb_rcvbulkpipe(x->usb, 1), x->reply, 512, &actual, 2000);
-  if (!ret && (actual != expected || get_unaligned_le16(x->reply) != (op | 0x80) ||
-                get_unaligned_le16(x->reply + 2))) ret = -EPROTO;
+  if (!ret && actual >= 4 && get_unaligned_le16(x->reply) == (op | 0x80) &&
+      get_unaligned_le16(x->reply + 2)) {
+   dev_warn(&x->usb->dev, "command op=0x%02x field=%u refused by the firmware: %*ph\n",
+            op, len >= 4 ? get_unaligned_le16(x->cmd + 2) : 0, min(actual, 16), x->reply);
+   return -EBADE;
+  }
+  if (!ret && (actual != expected || get_unaligned_le16(x->reply) != (op | 0x80))) ret = -EPROTO;
  }
  if (ret) {
   dev_err(&x->usb->dev,
@@ -297,6 +304,16 @@ static void fault_device(struct xl *x, int err)
   c->active = false;
   c->can.state = CAN_STATE_STOPPED;
  }
+}
+/* io held. The firmware refused a setting of the channel start: the device
+ * stays usable. The channel goes back to its stopped state; only a USB error
+ * on that way faults the device.
+ */
+static int start_refused(struct xl_chan *c)
+{
+ int ret = stop_hw(c);
+ if (ret && ret != -EBADE) fault_device(c->xl, ret);
+ return -EINVAL;
 }
 /* A channel-local CAN/status/TX-receipt problem is not a USB failure.
  * Only a failed stop command escalates to the device-wide transport handler.
@@ -757,7 +774,8 @@ static int xl_open(struct net_device *net)
             c->index + 1, c->can.bittiming.bitrate);
    ret = start_hw(c);
   }
-  if (ret) fault_device(x, ret);
+  if (ret == -EBADE) ret = start_refused(c);
+  else if (ret) fault_device(x, ret);
  }
  if (!ret) {
   c->closing = false;
@@ -794,6 +812,7 @@ static int xl_set_mode(struct net_device *net, enum can_mode mode)
  /* enter_bus_off already confirmed stop and released the echo slot. */
  ret = drain(x);
  if (!ret) ret = start_hw(c);
+ if (ret == -EBADE) { ret = start_refused(c); goto out; }
  if (ret) { fault_device(x, ret); goto out; }
  spin_lock_irq(&c->berr_lock);
  c->bec_valid = false;
@@ -1090,7 +1109,189 @@ static const struct attribute_group xl_info_group = {
  .name = "cancasexl", .attrs = xl_info_attrs,
 };
 
-static int init_runtime(struct xl *x)
+/* Opcode 0x33 tells runtime firmware and boot code apart: the boot code
+ * answers with status 0x40 and a text. Marks no fault: the caller decides
+ * what a missing answer means.
+ */
+static int firmware_state(struct xl *x)
+{
+ int ret, actual = 0;
+ memset(x->cmd, 0, 4);
+ x->cmd[0] = 0x33;
+ ret = usb_bulk_msg(x->usb, usb_sndbulkpipe(x->usb, 1), x->cmd, 2, &actual, 500);
+ if (!ret && actual != 2) ret = -EIO;
+ if (!ret) ret = usb_bulk_msg(x->usb, usb_rcvbulkpipe(x->usb, 1), x->reply, 512, &actual, 500);
+ if (ret) return ret;
+ if (actual == 6 && get_unaligned_le16(x->reply) == 0xb3 && !get_unaligned_le16(x->reply + 2))
+  return XL_RUNTIME;
+ if (actual >= 13 && get_unaligned_le16(x->reply) == 0xb3 &&
+     get_unaligned_le16(x->reply + 2) == 0x40 && !memcmp(x->reply + 4, "bootcode:", 9))
+  return XL_BOOTCODE;
+ dev_err(&x->usb->dev, "unknown answer to the firmware query: %*ph\n", min(actual, 16), x->reply);
+ return -EPROTO;
+}
+/* The query is repeated while no answer comes. A configuration request sets
+ * the data toggles of the host back, the device keeps its own. After an odd
+ * number of packets the two disagree and one transfer per direction is
+ * dropped: first the command, then the answer to the next one. Seen on the
+ * device after the firmware start; the third query was answered. The query
+ * changes nothing in the device.
+ */
+static int query_firmware(struct xl *x)
+{
+ int state, tries, actual;
+ for (tries = 0; tries < 4; tries++) {
+  state = firmware_state(x);
+  if (state != -ETIMEDOUT) break;
+ }
+ if (tries && state >= 0) {
+  /* An answer that came after its timeout must not pass for the answer to the next command. */
+  for (tries = 0; tries < 4; tries++)
+   if (usb_bulk_msg(x->usb, usb_rcvbulkpipe(x->usb, 1), x->reply, 512, &actual, 100)) break;
+ }
+ return state;
+}
+/* Boot code command from a buffer of its own: download packets are larger
+ * than x->cmd. A failure ends the probe, there is no running device to fault.
+ */
+static int boot_command(struct xl *x, u8 *buf, unsigned int len, unsigned int expected)
+{
+ int ret, actual = 0;
+ ret = usb_bulk_msg(x->usb, usb_sndbulkpipe(x->usb, 1), buf, len, &actual, 2000);
+ if (!ret && actual != len) ret = -EIO;
+ if (ret) return ret;
+ ret = usb_bulk_msg(x->usb, usb_rcvbulkpipe(x->usb, 1), x->reply, 512, &actual, 2000);
+ if (ret) return ret;
+ if (actual != expected || get_unaligned_le16(x->reply) != (get_unaligned_le16(buf) | 0x80) ||
+     get_unaligned_le16(x->reply + 2)) {
+  dev_err(&x->usb->dev, "boot command 0x%02x: unexpected answer %*ph\n",
+          buf[0], min(actual, 16), x->reply);
+  return -EPROTO;
+ }
+ return 0;
+}
+/* The two boot code identities seen so far, with the field that follows. */
+static bool boot_identity_known(const u8 *r)
+{
+ static const u8 a[12] = { 0xc1, 0, 0, 0, 0x0c, 0, 0, 3, 0xa7, 0, 0, 0 };
+ static const u8 b[12] = { 0xc1, 0, 0, 0, 0x0a, 0, 6, 1, 0xa7, 0, 0, 0 };
+ u32 field = get_unaligned_le32(r + 12);
+ return (!memcmp(r, a, 12) && (field == 0 || field == 9)) || (!memcmp(r, b, 12) && field == 9);
+}
+/* Packet of the download command 0x40: final flag, RAM address, length, data. */
+static unsigned int download_packet(u8 *buf, const u8 *image, unsigned int off)
+{
+ unsigned int size = min_t(unsigned int, XL_FIRMWARE_CHUNK, XL_FIRMWARE_SIZE - off);
+ memset(buf, 0, 14);
+ buf[0] = 0x40;
+ buf[2] = off + size == XL_FIRMWARE_SIZE;
+ put_unaligned_le32(XL_FIRMWARE_BASE + off, buf + 6);
+ put_unaligned_le32(size, buf + 10);
+ memcpy(buf + 14, image + off, size);
+ buf[14 + size] = 0;
+ return 15 + size;
+}
+/* Only the image of firmware 8.7.16 is sent to the device. */
+static int check_image(struct xl *x, const u8 *data, size_t size)
+{
+ u8 digest[32];
+ if (size != XL_FIRMWARE_SIZE) {
+  dev_err(&x->usb->dev, "firmware %s: %zu bytes, expected %u\n", XL_FIRMWARE, size, XL_FIRMWARE_SIZE);
+  return -EINVAL;
+ }
+ sha256(data, size, digest);
+ if (memcmp(digest, xl_firmware_sha256, sizeof(digest))) {
+  dev_err(&x->usb->dev, "firmware %s is not the image of firmware 8.7.16 (SHA-256)\n", XL_FIRMWARE);
+  return -EINVAL;
+ }
+ return 0;
+}
+/* Boot code in configuration 2: identity, download to RAM, start request.
+ * The started firmware sets up its USB side anew, so the configuration is
+ * set once more. Measured on the device: no detour over configuration 0.
+ */
+static int load_firmware(struct xl *x)
+{
+ const struct firmware *fw;
+ unsigned int off;
+ u8 *buf;
+ int ret = request_firmware(&fw, XL_FIRMWARE, &x->usb->dev);
+ if (ret) {
+  dev_err(&x->usb->dev, "firmware %s not available (%d): run kernel/install-autostart.sh\n",
+          XL_FIRMWARE, ret);
+  return ret;
+ }
+ buf = kzalloc(16 + XL_FIRMWARE_CHUNK, GFP_KERNEL);
+ ret = buf ? check_image(x, fw->data, fw->size) : -ENOMEM;
+ if (ret) goto out;
+ buf[0] = 0x41;
+ ret = boot_command(x, buf, 60, 60);
+ if (ret) {
+  dev_err(&x->usb->dev, "boot code identity query failed: %d\n", ret);
+  goto out;
+ }
+ if (!boot_identity_known(x->reply)) {
+  dev_err(&x->usb->dev, "unknown boot code identity: %*ph\n", 16, x->reply);
+  ret = -ENODEV;
+  goto out;
+ }
+ for (off = 0; off < XL_FIRMWARE_SIZE; off += XL_FIRMWARE_CHUNK) {
+  ret = boot_command(x, buf, download_packet(buf, fw->data, off), 6);
+  if (ret) {
+   dev_err(&x->usb->dev, "firmware download failed at offset %u: %d\n", off, ret);
+   goto out;
+  }
+ }
+ ret = usb_control_msg(x->usb, usb_sndctrlpipe(x->usb, 0), 1,
+                       USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_DEVICE, 1, 0, NULL, 0, 2000);
+ if (ret < 0) {
+  dev_err(&x->usb->dev, "firmware start request failed: %d\n", ret);
+  goto out;
+ }
+ msleep(100);
+ ret = usb_reset_configuration(x->usb);
+ if (ret) dev_err(&x->usb->dev, "setting configuration 2 after the firmware start failed: %d\n", ret);
+out:
+ kfree(buf);
+ release_firmware(fw);
+ return ret;
+}
+/* Bring the device to runtime firmware. *cold tells init_runtime() that the
+ * firmware was started here and its channels were never set up.
+ */
+static int prepare_firmware(struct xl *x, bool *cold)
+{
+ int state = query_firmware(x);
+ if (state == -ETIMEDOUT) {
+  /* The device stays silent. A USB reset restarts its boot code; the
+   * RAM firmware does not survive it.
+   */
+  dev_info(&x->usb->dev, "no answer to the firmware query: USB reset\n");
+  state = usb_reset_device(x->usb);
+  if (!state) state = query_firmware(x);
+ }
+ if (state < 0) {
+  dev_err(&x->usb->dev, "firmware query failed: %d\n", state);
+  return state;
+ }
+ if (state == XL_RUNTIME) return 0;
+ state = load_firmware(x);
+ if (state) return state;
+ state = query_firmware(x);
+ if (state != XL_RUNTIME) {
+  dev_err(&x->usb->dev, "firmware does not answer after its start: %d\n", state);
+  return state < 0 ? state : -EIO;
+ }
+ *cold = true;
+ dev_info(&x->usb->dev, "firmware loaded from %s\n", XL_FIRMWARE);
+ return 0;
+}
+/* cold: the firmware was started by this probe and no channel runs, so the
+ * channel stop 0x19 is left out; firmware started a moment ago was seen to
+ * refuse it. With firmware found running, a refused stop means the channel
+ * does not run.
+ */
+static int init_runtime(struct xl *x, bool cold)
 {
  unsigned int i;
  int ret = simple(x, 0x33, 0, 2);
@@ -1112,7 +1313,8 @@ static int init_runtime(struct xl *x)
  setup_cmd(x, 0x2a, 0); put_unaligned_le32(250, x->cmd + 4);
  ret = command(x, 8, 6);
  for (i = 0; i < 2 && !ret; i++) {
-  ret = simple(x, 0x19, i, 4);
+  if (!cold) ret = simple(x, 0x19, i, 4);
+  if (ret == -EBADE) ret = 0;
   if (!ret) ret = simple(x, 0x23, i, 12);
   if (!ret) ret = filter(x, i, false);
  }
@@ -1128,13 +1330,24 @@ static int xl_probe(struct usb_interface *intf, const struct usb_device_id *id)
  struct usb_device *usb = interface_to_usbdev(intf);
  struct xl *x;
  unsigned int i, registered = 0, endpoints = 0;
+ bool cold = false;
  int ret;
  if (std_filter[0] > 2 || std_filter[1] > 2) return -EINVAL;
- if (intf->cur_altsetting->desc.bInterfaceNumber != 0 ||
-     usb->actconfig->desc.bConfigurationValue != 2) {
-  dev_info(&intf->dev, "runtime config 2 required; prepare firmware before loading module\n");
+ if (intf->cur_altsetting->desc.bInterfaceNumber != 0) return -ENODEV;
+ if (usb->actconfig->desc.bConfigurationValue == 1) {
+  /* Configuration after power-up: command endpoints only. Firmware and
+   * CAN run in configuration 2. The USB core switches from its work
+   * queue, then this probe runs again for the new interface.
+   */
+  if (usb->descriptor.bNumConfigurations < 2) {
+   dev_err(&intf->dev, "boot code reports one configuration (hardware version 2): not supported\n");
+   return -ENODEV;
+  }
+  ret = usb_driver_set_configuration(usb, 2);
+  if (ret) dev_err(&intf->dev, "request for configuration 2 failed: %d\n", ret);
   return -ENODEV;
  }
+ if (usb->actconfig->desc.bConfigurationValue != 2) return -ENODEV;
  for (i = 0; i < intf->cur_altsetting->desc.bNumEndpoints; i++) {
   struct usb_endpoint_descriptor *e = &intf->cur_altsetting->endpoint[i].desc;
   if (!usb_endpoint_xfer_bulk(e) || usb_endpoint_maxp(e) != 512) return -ENODEV;
@@ -1145,7 +1358,6 @@ static int xl_probe(struct usb_interface *intf, const struct usb_device_id *id)
   }
  }
  if (endpoints != 31) return -ENODEV;
- if (!handoff_allowed(usb)) return -ENODEV;
  x = kzalloc(sizeof(*x), GFP_KERNEL);
  if (!x) return -ENOMEM;
  x->usb = usb_get_dev(usb); mutex_init(&x->io);
@@ -1153,7 +1365,9 @@ static int xl_probe(struct usb_interface *intf, const struct usb_device_id *id)
  x->rx = kmalloc(RX_SIZE, GFP_KERNEL); x->tx = kmalloc(24, GFP_KERNEL);
  ret = -ENOMEM;
  if (!x->cmd || !x->reply || !x->rx || !x->tx) goto fail;
- ret = init_runtime(x);
+ ret = prepare_firmware(x, &cold);
+ if (ret) goto fail;
+ ret = init_runtime(x, cold);
  if (ret) goto fail;
  for (i = 0; i < 2; i++) {
   struct net_device *net = alloc_candev(sizeof(struct xl_chan), 1);
@@ -1221,11 +1435,16 @@ static const struct usb_device_id xl_ids[] = {
  { USB_DEVICE_INTERFACE_NUMBER(0x1248, 0x1001, 0) }, { }
 };
 MODULE_DEVICE_TABLE(usb, xl_ids);
+/* soft_unbind: the USB core leaves the endpoints usable until disconnect()
+ * returns. Without it the channel stop of rmmod or unbind never reaches the
+ * device and a running channel keeps acknowledging on the bus.
+ */
 static struct usb_driver xl_driver = {
  .name = "cancasexl", .probe = xl_probe, .disconnect = xl_disconnect, .id_table = xl_ids,
+ .soft_unbind = 1,
 };
 module_usb_driver(xl_driver);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Experimental CANcase XL runtime-only SocketCAN driver");
-MODULE_VERSION("0.1.23");
+MODULE_DESCRIPTION("Experimental CANcase XL SocketCAN driver");
+MODULE_VERSION("0.2.0");
 

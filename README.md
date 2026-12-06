@@ -186,11 +186,14 @@ controller on the same bus. `tools/bittiming_listen_test.py`: 366 checks,
   1300 to 1950 frames/s sent, 3970 and 7340 to 7450 frames/s received.
 - Listen-only: no acknowledge, own frame dropped and never on the bus,
   reception of acknowledged frames, normal operation afterwards.
+- Installer: an update from 0.1.22 with 0.1.21 still registered leaves only
+  0.1.23 in `dkms status`, `/var/lib/dkms/cancasexl` and `/usr/src`. The
+  installed module stays in place and other DKMS modules are unchanged. The
+  hardware test passes again with the installed module.
 
 Not covered: the position of the sample point was not measured, only
 communication with each setting. Triple sampling is not offered. Other
-transceiver piggybacks and other hardware revisions are untested. The installer
-cleanup has only run in the synthetic test, not in a real installation.
+transceiver piggybacks and other hardware revisions are untested.
 
 Synthetic checks:
 ```sh

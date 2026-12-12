@@ -46,6 +46,14 @@ static const u8 xl_firmware_sha256[32] = {
  0x15, 0xb9, 0x38, 0xa0, 0xab, 0x3c, 0xcd, 0x96, 0x8b, 0x06, 0xf8, 0x66, 0x0a, 0x5a, 0xba, 0x9b,
 };
 enum { XL_RUNTIME, XL_BOOTCODE };
+/* The device takes 34 transmit frames per channel and stalls the endpoint
+ * beyond that. The window stays below, so a transmit URB never waits.
+ */
+#define XL_TX_WINDOW 32
+/* Bytes 2-3 of a transmit record come back in its receipt. The high byte is
+ * the one the vendor driver sends, the low byte carries the ring slot.
+ */
+#define XL_TX_TAG 0x0100
 struct xl;
 #define DIAG_VARIANTS 32
 #define DIAG_STATES 256
@@ -58,16 +66,23 @@ struct xl_chan {
  struct xl *xl;
  struct net_device *net;
  unsigned int index;
- spinlock_t txlock;
+ spinlock_t txlock; /* transmit ring, between xl_xmit and the worker */
  spinlock_t berr_lock; /* netlink snapshot; never take io from the getter */
  struct can_berr_counter bec;
  bool bec_valid;
- struct sk_buff *queued;
- struct can_frame sent;
- bool active, pending;
+ /* Transmit ring: frames handed to the device whose receipt has not
+  * arrived, oldest at tx_tail. Both counters run free; the echo skb of a
+  * frame sits in the slot counter % XL_TX_WINDOW.
+  */
+ struct can_frame sent[XL_TX_WINDOW];
+ unsigned int tx_head, tx_tail;
+ bool tx_open; /* xl_xmit takes frames */
+ unsigned long deadline; /* receipt of the oldest open frame */
+ struct usb_anchor tx_urbs;
+ int tx_status; /* first failed transmit URB, set by its completion */
+ bool active;
  bool closing; /* serialized with restart and RX by io */
- bool pending_can_error; /* confirmed TX-side CAN error for the pending frame */
- unsigned long deadline;
+ bool pending_can_error; /* confirmed TX-side CAN error for the oldest open frame */
  bool diagnostic_armed;
  unsigned long diagnostic_deadline;
  unsigned int diagnostic_states, diagnostic_variants, diagnostic_untracked;
@@ -87,11 +102,6 @@ struct xl {
  bool dead, fault, ready;
  u8 *cmd, *reply, *rx, *tx; /* heap buffers required for USB DMA */
 };
-/* A/B comparison: false restores the 0.1.3 idle delay policy. */
-static bool fast_poll = true;
-module_param(fast_poll, bool, 0444);
-MODULE_PARM_DESC(fast_poll, "Avoid idle sleep while TX awaits a hardware receipt (default true)");
-
 /* Restrictive fallback: stop the affected channel on its first CAN error. */
 static bool isolate_can_errors;
 module_param(isolate_can_errors, bool, 0444);
@@ -240,6 +250,71 @@ static int filter(struct xl *x, unsigned int ch, bool on)
  standard_bitmap(x->cmd + 10, std_filter[ch], on);
  return command(x, 267, 6);
 }
+/* Frames handed to the device whose receipt has not arrived. */
+static unsigned int tx_open_frames(struct xl_chan *c)
+{
+ unsigned int n;
+ spin_lock_bh(&c->txlock);
+ n = c->tx_head - c->tx_tail;
+ spin_unlock_bh(&c->txlock);
+ return n;
+}
+/* io held. The channel runs: xl_xmit takes frames, the ring starts empty. */
+static void open_tx(struct xl_chan *c)
+{
+ spin_lock_bh(&c->txlock);
+ c->tx_head = 0; c->tx_tail = 0;
+ WRITE_ONCE(c->tx_status, 0);
+ c->tx_open = true;
+ spin_unlock_bh(&c->txlock);
+}
+/* io held. xl_xmit takes no more frames. Transmit URBs that have not
+ * completed are taken back, so that nothing follows on the endpoint.
+ */
+static void block_tx(struct xl_chan *c)
+{
+ spin_lock_bh(&c->txlock);
+ c->tx_open = false;
+ spin_unlock_bh(&c->txlock);
+ usb_kill_anchored_urbs(&c->tx_urbs);
+}
+/* io held. The channel stop leaves the transmit frames queued in the device:
+ * of N frames without receipt all but one went onto the bus at the next
+ * channel start. A record with tag 0x0e on the transmit endpoint empties the
+ * queue, also a full one. The vendor driver writes it at this place of its
+ * channel stop. The device answers with a record of the same tag on the event
+ * endpoint; record() passes over it.
+ */
+static int flush_tx(struct xl_chan *c)
+{
+ struct xl *x = c->xl;
+ int ret, actual = 0;
+ if (x->dead || x->fault)
+  return -ENODEV;
+ memset(x->tx, 0, 24); x->tx[0] = 0x0e; x->tx[1] = c->index;
+ ret = usb_bulk_msg(x->usb, usb_sndbulkpipe(x->usb, 3 + c->index), x->tx, 24, &actual, 2000);
+ if (!ret && actual != 24) ret = -EIO;
+ if (ret)
+  dev_err(&x->usb->dev, "transmit queue flush failed: channel=%u endpoint=0x%02x status=%d actual=%d expected=24\n",
+          c->index + 1, 3 + c->index, ret, actual);
+ return ret;
+}
+/* io held. flush: the channel was started. A channel whose start the
+ * firmware refused has taken no frame.
+ */
+static int stop_channel(struct xl_chan *c, bool flush)
+{
+ struct xl *x = c->xl;
+ int ret;
+ block_tx(c);
+ setup_cmd(x, 0x20, c->index);
+ put_unaligned_le32(9, x->cmd + 4);
+ ret = command(x, 8, 6);
+ if (!ret) ret = simple(x, 0x19, c->index, 4);
+ if (!ret && flush) ret = flush_tx(c);
+ if (!ret) ret = filter(x, c->index, false);
+ return ret;
+}
 /* Opcode 0x1d: bit rate, TSEG1, TSEG2, SJW, number of samples. The firmware
  * derives the prescaler from the bit rate and the segment sum.
  * Opcode 0x1c: output mode, 1 = normal, 2 = transmitter off: no acknowledge
@@ -269,27 +344,24 @@ static int start_hw(struct xl_chan *c)
 }
 static int stop_hw(struct xl_chan *c)
 {
- struct xl *x = c->xl;
- int ret;
- setup_cmd(x, 0x20, c->index);
- put_unaligned_le32(9, x->cmd + 4);
- ret = command(x, 8, 6);
- if (!ret) ret = simple(x, 0x19, c->index, 4);
- if (!ret) ret = filter(x, c->index, false);
- return ret;
+ return stop_channel(c, true);
 }
+/* io held. Ends every open frame without a receipt: the echo ring is emptied
+ * and the frames count as dropped. The queue in the device is emptied by
+ * stop_hw().
+ */
 static void cancel_tx(struct xl_chan *c)
 {
- struct sk_buff *skb;
+ unsigned int n;
+ block_tx(c);
  spin_lock_bh(&c->txlock);
- skb = c->queued; c->queued = NULL;
+ n = c->tx_head - c->tx_tail;
+ for (; c->tx_tail != c->tx_head; c->tx_tail++)
+  can_free_echo_skb(c->net, c->tx_tail % XL_TX_WINDOW, NULL);
+ c->tx_head = 0; c->tx_tail = 0;
+ WRITE_ONCE(c->tx_status, 0);
  spin_unlock_bh(&c->txlock);
- if (skb) { dev_kfree_skb_any(skb); c->net->stats.tx_dropped++; }
- if (c->pending) {
-  can_free_echo_skb(c->net, 0, NULL);
-  c->pending = false;
-  c->net->stats.tx_dropped++;
- }
+ c->net->stats.tx_dropped += n;
 }
 static void fault_device(struct xl *x, int err)
 {
@@ -311,7 +383,7 @@ static void fault_device(struct xl *x, int err)
  */
 static int start_refused(struct xl_chan *c)
 {
- int ret = stop_hw(c);
+ int ret = stop_channel(c, false);
  if (ret && ret != -EBADE) fault_device(c->xl, ret);
  return -EINVAL;
 }
@@ -508,10 +580,10 @@ static int can_error(struct xl_chan *c, const u8 *r)
  if (diagnostic_channel(c)) { diagnostic_arm(c); return 0; }
  if (!isolate_can_errors) {
   /* Do not discard a frame which the controller can still retransmit.
-   * Keep one echo slot and backpressure until receipt or explicit down/up.
+   * Keep the open frames and backpressure until receipt or explicit down/up.
    * RX-side errors do not explain a missing TX receipt.
    */
-  if (c->pending && !(ecc & 0x20)) c->pending_can_error = true;
+  if (!(ecc & 0x20) && tx_open_frames(c)) c->pending_can_error = true;
   return 0;
  }
  return halt_channel(c, "restrictive CAN error policy");
@@ -561,24 +633,38 @@ static int record(struct xl *x, const u8 *r)
  if (r[15] & 0x04) id |= CAN_RTR_FLAG;
  if (!c->active || c->closing) return 0;
  if (r[15] & 0x01) {
-  if (!c->pending || c->sent.can_id != id || can_get_cc_dlc(&c->sent, c->can.ctrlmode) != r[14] ||
-      (!(id & CAN_RTR_FLAG) && memcmp(c->sent.data, r + 16, len))) {
+  /* Receipts arrive in the order of transmission: this one belongs to the
+   * oldest open frame and carries the tag of its slot.
+   */
+  unsigned int slot, open;
+  struct can_frame sent;
+  spin_lock_bh(&c->txlock);
+  open = c->tx_head - c->tx_tail;
+  slot = c->tx_tail % XL_TX_WINDOW;
+  sent = c->sent[slot];
+  if (!open || get_unaligned_le16(r + 2) != (XL_TX_TAG | slot) || sent.can_id != id ||
+      can_get_cc_dlc(&sent, c->can.ctrlmode) != r[14] ||
+      (!(id & CAN_RTR_FLAG) && memcmp(sent.data, r + 16, len))) {
+   spin_unlock_bh(&c->txlock);
    dev_err(&x->usb->dev,
-           "TX receipt rejected: channel=%u pending=%u expected_id=0x%08x received_id=0x%08x expected_dlc=%u received_dlc=%u data_match=%u\n",
-           ch + 1, c->pending, c->sent.can_id, id,
-           can_get_cc_dlc(&c->sent, c->can.ctrlmode), r[14],
-           !!((id & CAN_RTR_FLAG) || !memcmp(c->sent.data, r + 16, len)));
+           "TX receipt rejected: channel=%u open=%u expected_tag=0x%04x received_tag=0x%04x expected_id=0x%08x received_id=0x%08x expected_dlc=%u received_dlc=%u data_match=%u\n",
+           ch + 1, open, XL_TX_TAG | slot, get_unaligned_le16(r + 2), sent.can_id, id,
+           can_get_cc_dlc(&sent, c->can.ctrlmode), r[14],
+           !!((id & CAN_RTR_FLAG) || !memcmp(sent.data, r + 16, len)));
    return -EPROTO;
   }
   /* The CAN echo helper delivers requested TX timestamps to MSG_ERRQUEUE.
-   * Set the stamp before it consumes the echo skb. io protects ownership.
+   * Set the stamp before it consumes the echo skb.
    */
-  skb = c->can.echo_skb[0];
+  skb = c->can.echo_skb[slot];
   if (skb) skb_hwtstamps(skb)->hwtstamp = ns_to_ktime(xl_timestamp_ns(r));
-  c->net->stats.tx_bytes += can_get_echo_skb(c->net, 0, NULL);
-  c->pending = false; c->pending_can_error = false;
+  c->net->stats.tx_bytes += can_get_echo_skb(c->net, slot, NULL);
   c->net->stats.tx_packets++;
+  c->tx_tail++;
+  c->deadline = jiffies + 5 * HZ;
   netif_wake_queue(c->net);
+  spin_unlock_bh(&c->txlock);
+  c->pending_can_error = false;
  } else {
   skb = alloc_can_skb(c->net, &cf);
   if (!skb) { c->net->stats.rx_dropped++; return 0; }
@@ -703,53 +789,38 @@ static int worker(void *arg)
   if (!x->ready) { mutex_unlock(&x->io); msleep(10); continue; }
   for (i = 0; i < 2 && !ret; i++) {
    struct xl_chan *c = netdev_priv(x->net[i]);
-   struct sk_buff *skb;
-   int actual = 0;
+   bool open, late;
    if (!c->active || c->closing) continue;
    ret = diagnostic_tick(c);
    if (ret || !c->active) continue;
-   if (c->pending) {
-    if (time_after_eq(jiffies, c->deadline) &&
-        (isolate_can_errors || !c->pending_can_error))
-     ret = halt_channel(c, "TX receipt timeout");
+   /* xl_xmit hands the frames to the device. Here: a transmit URB that
+    * failed and the receipt of the oldest open frame.
+    */
+   ret = READ_ONCE(c->tx_status);
+   if (ret) {
+    dev_err(&x->usb->dev, "USB TX failed: channel=%u endpoint=0x%02x status=%d\n", i + 1, 3 + i, ret);
     continue;
    }
    spin_lock_bh(&c->txlock);
-   skb = c->queued; c->queued = NULL;
+   open = c->tx_head != c->tx_tail;
+   late = open && time_after_eq(jiffies, c->deadline);
    spin_unlock_bh(&c->txlock);
-   if (!skb) continue;
-   c->sent = *(struct can_frame *)skb->data;
-   memset(x->tx, 0, 24); x->tx[0] = 1; x->tx[1] = i;
-   put_unaligned_le16(0x106, x->tx + 2);
-   put_unaligned_le32(c->sent.can_id & ~CAN_RTR_FLAG, x->tx + 10);
-   x->tx[14] = can_get_cc_dlc(&c->sent, c->can.ctrlmode);
-   x->tx[15] = (c->sent.can_id & CAN_RTR_FLAG) ? 0x05 : 0x01;
-   if (!(c->sent.can_id & CAN_RTR_FLAG))
-    memcpy(x->tx + 16, c->sent.data, c->sent.len);
-   ret = can_put_echo_skb(skb, c->net, 0, 0);
-   if (ret) { c->net->stats.tx_dropped++; break; }
+   if (!open) continue;
    diagnostic_arm(c);
-   c->pending_can_error = false;
-   c->pending = true; c->deadline = jiffies + 5 * HZ;
-   ret = usb_bulk_msg(x->usb, usb_sndbulkpipe(x->usb, 3 + i), x->tx, 24, &actual, 2000);
-   if (ret || actual != 24)
-    dev_err(&x->usb->dev, "USB TX failed: channel=%u endpoint=0x%02x status=%d actual=%d expected=24\n",
-            i + 1, 3 + i, ret, actual);
-   if (!ret && actual != 24) ret = -EIO;
+   if (late && (isolate_can_errors || !c->pending_can_error))
+    ret = halt_channel(c, "TX receipt timeout");
   }
   if (!ret) { ret = receive(x, 1); idle = ret == 0; if (ret > 0) ret = 0; }
   if (ret) fault_device(x, ret);
-  /* count=0 does not imply an idle device: a receipt can still be pending.
-   * Keep polling in that case, and while a newly queued skb awaits USB.
-   * Retain the original sleep when there is no TX work (including RX-only).
-   * All pending state is protected by io; queued is protected by txlock. */
-  if (fast_poll && !ret) {
+  /* count=0 does not imply an idle device: receipts can still be on their
+   * way. Keep polling while a channel has open frames that the controller
+   * still tries to send; sleep when there is no TX work (including RX-only).
+   */
+  if (!ret) {
    for (i = 0; i < 2; i++) {
     struct xl_chan *c = netdev_priv(x->net[i]);
-    if (!c->active || c->closing) continue;
-    spin_lock_bh(&c->txlock);
-    tx_busy |= (c->pending && !c->pending_can_error) || c->queued != NULL;
-    spin_unlock_bh(&c->txlock);
+    if (!c->active || c->closing || c->pending_can_error) continue;
+    tx_busy |= tx_open_frames(c) != 0;
    }
   }
   mutex_unlock(&x->io);
@@ -789,6 +860,7 @@ static int xl_open(struct net_device *net)
    dev_info(&x->usb->dev, "diagnostic ch%u begin\n", c->index + 1);
   c->pending_can_error = false;
   c->active = true; c->can.state = CAN_STATE_ERROR_ACTIVE;
+  open_tx(c);
   netif_carrier_on(net); netif_start_queue(net);
  }
  mutex_unlock(&x->io);
@@ -821,6 +893,7 @@ static int xl_set_mode(struct net_device *net, enum can_mode mode)
  c->diagnostic_armed = false;
  c->active = true;
  c->can.state = CAN_STATE_ERROR_ACTIVE;
+ open_tx(c);
  netif_wake_queue(net);
  dev_info(&x->usb->dev, "channel %u restarted after bus-off\n", c->index + 1);
 out:
@@ -851,24 +924,84 @@ static int xl_stop(struct net_device *net)
  close_candev(net);
  return 0;
 }
+/* Completion of a transmit URB. The ring belongs to xl_xmit and the worker:
+ * a failure is only noted here, the worker acts on it.
+ */
+static void xl_tx_done(struct urb *urb)
+{
+ struct xl_chan *c = urb->context;
+ switch (urb->status) {
+ case 0:
+ case -ENOENT: case -ECONNRESET: case -ESHUTDOWN: /* taken back by block_tx() */
+  return;
+ }
+ if (!READ_ONCE(c->tx_status)) WRITE_ONCE(c->tx_status, urb->status);
+}
+/* Hands the frame to the device at once. Up to XL_TX_WINDOW frames are on
+ * their way; the queue stops at that number and continues with a receipt.
+ * The echo skb is in its slot before the URB leaves, the receipt cannot
+ * arrive earlier.
+ */
 static netdev_tx_t xl_xmit(struct sk_buff *skb, struct net_device *net)
 {
  struct xl_chan *c = netdev_priv(net);
+ struct xl *x = c->xl;
+ struct can_frame frame;
+ struct urb *urb;
+ unsigned int slot;
+ u8 *r;
+ int ret;
  if (can_dropped_invalid_skb(net, skb)) return NETDEV_TX_OK;
  /* A listening channel never transmits. */
- if (c->can.ctrlmode & CAN_CTRLMODE_LISTENONLY) {
-  dev_kfree_skb_any(skb); net->stats.tx_dropped++;
-  return NETDEV_TX_OK;
- }
+ if (c->can.ctrlmode & CAN_CTRLMODE_LISTENONLY) goto drop;
  spin_lock(&c->txlock);
- if (READ_ONCE(c->xl->dead) || READ_ONCE(c->xl->fault)) {
-  spin_unlock(&c->txlock); dev_kfree_skb_any(skb); net->stats.tx_dropped++;
-  return NETDEV_TX_OK;
+ if (READ_ONCE(x->dead) || READ_ONCE(x->fault) || !c->tx_open) goto drop_locked;
+ if (c->tx_head - c->tx_tail >= XL_TX_WINDOW) {
+  netif_stop_queue(net);
+  spin_unlock(&c->txlock);
+  return NETDEV_TX_BUSY;
  }
- if (c->queued) { spin_unlock(&c->txlock); return NETDEV_TX_BUSY; }
- netif_stop_queue(net);
- c->queued = skb;
+ urb = usb_alloc_urb(0, GFP_ATOMIC);
+ r = urb ? kzalloc(24, GFP_ATOMIC) : NULL;
+ if (!r) { usb_free_urb(urb); goto drop_locked; }
+ frame = *(struct can_frame *)skb->data;
+ slot = c->tx_head % XL_TX_WINDOW;
+ r[0] = 1; r[1] = c->index;
+ put_unaligned_le16(XL_TX_TAG | slot, r + 2);
+ put_unaligned_le32(frame.can_id & ~CAN_RTR_FLAG, r + 10);
+ r[14] = can_get_cc_dlc(&frame, c->can.ctrlmode);
+ r[15] = (frame.can_id & CAN_RTR_FLAG) ? 0x05 : 0x01;
+ if (!(frame.can_id & CAN_RTR_FLAG))
+  memcpy(r + 16, frame.data, frame.len);
+ usb_fill_bulk_urb(urb, x->usb, usb_sndbulkpipe(x->usb, 3 + c->index), r, 24, xl_tx_done, c);
+ urb->transfer_flags |= URB_FREE_BUFFER;
+ /* can_put_echo_skb() consumes the skb, also when it fails. */
+ ret = can_put_echo_skb(skb, net, slot, 0);
+ if (ret) {
+  net->stats.tx_dropped++;
+ } else {
+  usb_anchor_urb(urb, &c->tx_urbs);
+  ret = usb_submit_urb(urb, GFP_ATOMIC);
+  if (ret) {
+   /* The worker stops the device with this status. */
+   usb_unanchor_urb(urb);
+   can_free_echo_skb(net, slot, NULL);
+   net->stats.tx_dropped++;
+   if (!READ_ONCE(c->tx_status)) WRITE_ONCE(c->tx_status, ret);
+  } else {
+   c->sent[slot] = frame;
+   if (c->tx_head == c->tx_tail) c->deadline = jiffies + 5 * HZ;
+   c->tx_head++;
+   if (c->tx_head - c->tx_tail >= XL_TX_WINDOW) netif_stop_queue(net);
+  }
+ }
  spin_unlock(&c->txlock);
+ usb_free_urb(urb);
+ return NETDEV_TX_OK;
+drop_locked:
+ spin_unlock(&c->txlock);
+drop:
+ dev_kfree_skb_any(skb); net->stats.tx_dropped++;
  return NETDEV_TX_OK;
 }
 /* This device supports Classical CAN only. No CAN-FD/XL MTU transition. */
@@ -1370,12 +1503,13 @@ static int xl_probe(struct usb_interface *intf, const struct usb_device_id *id)
  ret = init_runtime(x, cold);
  if (ret) goto fail;
  for (i = 0; i < 2; i++) {
-  struct net_device *net = alloc_candev(sizeof(struct xl_chan), 1);
+  struct net_device *net = alloc_candev(sizeof(struct xl_chan), XL_TX_WINDOW);
   struct xl_chan *c;
   if (!net) { ret = -ENOMEM; goto fail; }
   x->net[i] = net; c = netdev_priv(net);
   c->xl = x; c->net = net; c->index = i; spin_lock_init(&c->txlock);
   spin_lock_init(&c->berr_lock);
+  init_usb_anchor(&c->tx_urbs);
   c->can.do_get_berr_counter = xl_get_berr_counter;
   c->can.do_set_mode = xl_set_mode;
   c->can.ctrlmode_supported = CAN_CTRLMODE_CC_LEN8_DLC | CAN_CTRLMODE_LISTENONLY;
@@ -1446,5 +1580,5 @@ static struct usb_driver xl_driver = {
 module_usb_driver(xl_driver);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Experimental CANcase XL SocketCAN driver");
-MODULE_VERSION("0.2.0");
+MODULE_VERSION("0.2.1");
 

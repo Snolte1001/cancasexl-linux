@@ -67,9 +67,48 @@ not installed: the module is loaded with `insmod`, the image is offered through 
 the firmware loader (`/sys/module/firmware_class/parameters/path`), which the script restores.
 `--only reload,unbind,rmmod,reset,image,replug` selects sections.
 
-`tools/usb_probe.c` is the usbfs tool the measurements for 0.2.0 were taken with (firmware state,
-USB reset, pipelined transmission, boot code download). Release the driver from the device before
-using it; `cc -O2 -o usb_probe tools/usb_probe.c` builds it, without arguments it prints its commands.
+`tools/usb_probe.c` is the usbfs tool the measurements for 0.2.0 and 0.2.1 were taken with (firmware
+state, USB reset, pipelined transmission, boot code download, channel stop with queued frames).
+Release the driver from the device before using it; `cc -O2 -o usb_probe tools/usb_probe.c` builds
+it, without arguments it prints its commands. `XL_STOP_EXTRA=0e` adds the queue flush record to the
+channel stop of its transmit test and of `stop`, `XL_STOP_EXTRA=1e` command 0x1e to the transmit
+test. `drain` reads the event endpoint until it stays empty, ten seconds at most.
+
+## Transmit window and queue flush
+
+Connect the two Vector channels to each other on one terminated bus. No other node may acknowledge
+on it: disconnect other adapters or keep their interfaces DOWN. The script sets both interfaces
+itself and leaves them DOWN:
+
+```sh
+sudo python3 tools/tx_window_test.py --dut can123456_1 can123456_2
+```
+
+| Section | Content |
+|---|---|
+| `throughput` | one channel sends as fast as the driver takes frames, 5 s per direction at 500 kbit/s and 1 Mbit/s; required: 3300 and 5500 frames/s (`--min-500k`, `--min-1m`) |
+| `order` | 20000 numbered frames per direction (`--count`), received and confirmed in order |
+| `both` | the same with both channels sending at once |
+| `noack` | 1, 2, 10, 32 and 40 frames without an acknowledging node, interface down and up: no frame of them on the bus afterwards |
+| `stop` | interface down while it sends at full rate, six rounds: frames up to the stop in order, none afterwards; every sent frame is in `tx_packets`, in `tx_dropped` or in the interface queue |
+
+`--only` selects sections; without it the five above run. Three more sections exist:
+
+| Section | Content |
+|---|---|
+| `check` | 20 frames in each direction; when it fails, the other sections of the call are left out |
+| `short` | bus-off with open frames, needs a person at the bus: one channel sends at full rate, the script asks for a short circuit between CAN-H and CAN-L and waits for bus-off (`--short-wait`, 120 s), then asks to remove it and to press Enter. The channel must stay bus-off; after `ip link set ... type can restart` no frame from before may be on the bus. One round per channel, `--short-victim` selects one |
+| `busoff` | experiment: both channels send at once at 500 and 125 kbit/s until one is bus-off. With firmware 8.7.16 it ended in a device fault before bus-off (ERROR_MODES.md, overrun flag) |
+
+After a restart the script first listens for one second and then sends 200 frames per direction. A
+frame left in the device shows in the second step: it goes onto the bus ahead of the first new
+frame, and the driver rejects its receipt.
+
+`tools/xl_capture.py` runs on Windows with the vendor driver, python-can and USBPcap. `flush` records
+the USB traffic of a fixed sequence of XL API calls (queued frames without acknowledge,
+`xlCanFlushTransmitQueue`, `xlDeactivateChannel`, `xlActivateChannel`) together with a step log;
+`dump` lists the transfers of a capture per endpoint. The capture needs administrator rights.
+Captures stay outside the repository.
 
 Other test modules expose `--help`: `kernel_errors`, `kernel_filters`, and `kernel_diagnose`.
 Error tests deliberately interrupt communication and require the wiring described in their options.

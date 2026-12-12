@@ -133,3 +133,53 @@ refused command: `command op=0x.. field=. refused by the firmware`.
 This path is covered by synthetic tests only (`tests/test_restart.py`,
 `tests/test_firmware_load.py`). It was not provoked on the device: the CAN core
 refuses settings outside the controller limits before they reach the firmware.
+
+## Open frames (0.2.1)
+
+From 0.2.1 up to 32 frames per channel are with the device at once. What the
+sections above say about the pending frame applies to all of them:
+
+- After a transmit-side CAN error the open frames stay with the controller and
+  the receipt deadline is suspended. The interface queue stays stopped once 32
+  frames are open. A later receipt continues the queue.
+- A missing receipt of the oldest open frame without a transmit-side CAN error
+  stops that channel after five seconds. Each receipt starts the deadline
+  again.
+- Interface down, bus-off, restrictive isolation and the receipt timeout end
+  all open frames. They count in `tx_dropped`. The channel stop empties the
+  transmit queue of the device as well (see README.md): no frame from before
+  the stop goes onto the bus after the next start or restart.
+
+Bus-off was provoked on the hardware with a short circuit between CAN-H and
+CAN-L while the channel sent at full rate, on both channels, with
+`restart-ms 0`: the channel reported bus-off 3 ms after the first error and
+stayed off; `ip link set ... type can restart` brought it back without a frame
+from before (README.md, validation of 0.2.1). Automatic restart with
+`restart-ms` above 0 and a channel taken down during a pending restart were
+not part of that run.
+
+## Overrun flag (observed with 0.2.1)
+
+Bit 7 of the channel byte of an event record marks lost events. The driver
+counts it in `rx_over_errors` of the channel and treats it as a device fault,
+unchanged since its first version:
+
+```
+RX record failed: endpoint=0x82 actual=460 offset=316 tag=0x02 error=-75
+transport/protocol fault -75; replug required (not classified as bus-off)
+```
+
+Seen once: both channels of one device on the same bus, sending at once at
+500 and 125 kbit/s. The flag came in a CAN error record 17 ms after the second
+channel had started; the last logged transmit error counter of the
+500 kbit/s channel was 32. A reload of the module 18 s and 54 s later failed
+(`probe with driver cancasexl failed with error -110`). A USB reset brought
+the device back; the module loaded the firmware again.
+
+The same state after a rejected receipt (counter-test without the flush
+record, both channels running at the fault): a reload 13 s later failed with
+-110. Four minutes later the firmware answered command 0x33 over usbfs. The
+event endpoint delivered 30068 bytes in ten seconds and did not run empty:
+the fault leaves both channels running. After a channel stop with the flush
+record for both channels (`XL_STOP_EXTRA=0e tools/usb_probe ... stop`) the
+module loaded without a USB reset and both channels exchanged frames.

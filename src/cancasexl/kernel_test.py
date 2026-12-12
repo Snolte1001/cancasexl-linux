@@ -120,7 +120,7 @@ def main(argv=None):
         for row in before.values(): stats(row)
         report['before'] = before
         report['module'] = {}
-        for field, path in [('version', '/sys/module/cancasexl/version'), ('fast_poll', '/sys/module/cancasexl/parameters/fast_poll')]:
+        for field, path in [('version', '/sys/module/cancasexl/version')]:
             try: report['module'][field] = Path(path).read_text().strip()
             except OSError: report['module'][field] = None
         touched = True

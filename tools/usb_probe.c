@@ -5,6 +5,7 @@
  * every step prints what the device answered.
  *
  *   usb_probe PORT state
+ *   usb_probe PORT drain
  *   usb_probe PORT reset
  *   usb_probe PORT setconfig N
  *   usb_probe PORT stop
@@ -15,7 +16,10 @@
  * test ends when no receipt has arrived for HOLD_MS. TXN are the values of
  * bytes 2-3 of the transmit records, hexadecimal, used in turn. The
  * environment variable XL_STOP_ARG replaces the argument 9 of command 0x20
- * in the channel stop of the transmit test.
+ * in the channel stop of the transmit test. XL_STOP_EXTRA adds steps the
+ * vendor driver was seen to use in its channel stop: "1e" sends command 0x1e
+ * after command 0x20, "0e" writes a record with tag 0x0e to the transmit
+ * endpoint after the channel stop. Both: XL_STOP_EXTRA=1e,0e.
  * Build: cc -std=c11 -O2 -Wall -Wextra -o usb_probe usb_probe.c -lpthread
  */
 #define _GNU_SOURCE
@@ -229,6 +233,38 @@ static const char *state(void)
 	return firmware;
 }
 
+/* Read the event endpoint until it stays empty for 600 ms, ten seconds at most. */
+static int drain_events(void)
+{
+	static unsigned char buf[4096];
+	unsigned long transfers = 0, bytes = 0;
+	unsigned empty = 0;
+	double end = now() + 10;
+
+	if (claim())
+		return 1;
+	while (empty < 3 && now() < end) {
+		int n = bulk(0x82, buf, sizeof(buf), 200);
+
+		if (n == -ETIMEDOUT) {
+			empty++;
+			continue;
+		}
+		if (n < 0) {
+			printf("  event endpoint: %s\n", strerror(-n));
+			break;
+		}
+		empty = 0;
+		if (!transfers)
+			dump("first transfer", buf, n);
+		transfers++;
+		bytes += (unsigned long)n;
+	}
+	printf("drain: %lu transfers, %lu bytes; the endpoint %s\n", transfers, bytes,
+	       empty >= 3 ? "stayed empty for 600 ms" : "did not run empty");
+	return 0;
+}
+
 static int setconfig(unsigned n)
 {
 	int ret;
@@ -327,9 +363,11 @@ static void drain(void)
 			return;
 	}
 }
-/* Stop both channels the way the driver does. A refusal is printed, not fatal. */
+/* Stop both channels the way the driver did up to 0.2.0; XL_STOP_EXTRA=0e adds the
+ * record that empties the transmit queue. A refusal is printed, not fatal. */
 static int stop_channels(void)
 {
+	const char *extra = getenv("XL_STOP_EXTRA");
 	int ret = 0;
 
 	if (claim())
@@ -353,6 +391,13 @@ static int stop_channels(void)
 		}
 		if (simple(0x19, ch, 4))
 			ret = 2;
+		if (extra && strstr(extra, "0e")) {
+			unsigned char r[24] = { 0x0e };
+
+			r[1] = (unsigned char)ch;
+			n = bulk(3 + ch, r, 24, 1000);
+			printf("  channel %u: record 0x0e %s\n", ch + 1, n == 24 ? "written" : n < 0 ? strerror(-n) : "short");
+		}
 		n = command(f, sizeof(f));
 		if (!accepted(f, n, 6)) {
 			printf("  channel %u: filter reset not accepted\n", ch + 1);
@@ -387,6 +432,7 @@ static int tx_test(unsigned ch, unsigned bitrate, unsigned count, unsigned hold_
 	double *sorted, t0, t_sent, first = 0, last = 0;
 	uint64_t tick_first = 0, tick_last = 0;
 	uint32_t expected = 0;
+	const char *extra = getenv("XL_STOP_EXTRA");
 	pthread_t thread;
 	int n;
 
@@ -478,8 +524,23 @@ static int tx_test(unsigned ch, unsigned bitrate, unsigned count, unsigned hold_
 		if (n > 0)
 			dump("reply", reply, n);
 	}
+	if (extra && strstr(extra, "1e")) {
+		unsigned char e[14] = { 0x1e };
+
+		n = command(e, sizeof(e));
+		printf("  command 0x1e: %s\n", accepted(e, n, 6) ? "accepted" : "not accepted");
+	}
 	if (simple(0x19, ch, 4))
 		printf("  channel stop not accepted\n");
+	if (extra && strstr(extra, "0e")) {
+		unsigned char r[24] = { 0x0e };
+		double a = now();
+
+		r[1] = (unsigned char)ch;
+		n = bulk(3 + ch, r, 24, 1000);
+		printf("  record 0x0e: %s after %.1f ms\n", n == 24 ? "written" : n < 0 ? strerror(-n) : "short",
+		       (now() - a) * 1e3);
+	}
 	memset(f + 10, 0, 256);
 	if (!accepted(f, command(f, sizeof(f)), 6))
 		printf("  filter reset not accepted\n");
@@ -625,6 +686,8 @@ int main(int argc, char **argv)
 	open_device();
 	if (!strcmp(argv[2], "state") && argc == 3) {
 		state();
+	} else if (!strcmp(argv[2], "drain") && argc == 3) {
+		ret = drain_events();
 	} else if (!strcmp(argv[2], "reset") && argc == 3) {
 		reset_device();
 	} else if (!strcmp(argv[2], "setconfig") && argc == 4) {
@@ -655,7 +718,7 @@ int main(int argc, char **argv)
 	close(fd);
 	return ret;
 usage:
-	fprintf(stderr, "usage: usb_probe PORT state | reset | setconfig N | stop |\n"
+	fprintf(stderr, "usage: usb_probe PORT state | drain | reset | setconfig N | stop |\n"
 			"       tx CHANNEL BITRATE COUNT HOLD_MS [TXN[,TXN...]] | boot IMAGE DOWNLOAD_CONFIG direct|cfg0\n");
 	return 64;
 }

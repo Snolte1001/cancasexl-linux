@@ -20,7 +20,7 @@ while IFS= read -r line; do
         value=${token#*=}
         [[ $key =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || { bad=1; continue; }
         case "$key" in
-            isolate_can_errors|fast_poll)
+            isolate_can_errors)
                 case "${value,,}" in
                     1|y|yes|true) value=1 ;;
                     0|n|no|false) value=0 ;;

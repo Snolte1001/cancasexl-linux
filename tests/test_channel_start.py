@@ -1,10 +1,12 @@
-"""Compile the actual channel start and transmit entry with recorded USB commands."""
+"""Compile the actual channel start with recorded USB commands.
+
+The transmit path has its own test: tests/test_tx_window.py.
+"""
 from pathlib import Path
 import subprocess
 import tempfile
 source = (Path(__file__).resolve().parents[1] / 'kernel/cancasexl.c').read_text()
 start = source[source.index('static int start_hw('):source.index('static int stop_hw(')]
-xmit = source[source.index('static netdev_tx_t xl_xmit('):source.index('/* This device supports Classical CAN only')]
 start_prefix = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -64,49 +66,9 @@ int main(void) {
  return 0;
 }
 '''
-xmit_prefix = r'''
-#include <assert.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <linux/can/netlink.h>
-typedef uint32_t u32;
-typedef int netdev_tx_t;
-enum { NETDEV_TX_OK = 0, NETDEV_TX_BUSY = 16 };
-struct sk_buff { int freed; };
-struct xl { bool dead, fault; };
-struct xl_chan;
-struct net_device { struct xl_chan *priv; struct { unsigned tx_dropped; } stats; int stopped; };
-struct xl_chan { struct xl *xl; int txlock; struct sk_buff *queued; struct { u32 ctrlmode; } can; };
-#define netdev_priv(n) ((n)->priv)
-#define READ_ONCE(x) (x)
-#define spin_lock(x) ((void)(x))
-#define spin_unlock(x) ((void)(x))
-static bool invalid;
-static bool can_dropped_invalid_skb(struct net_device *n, struct sk_buff *s) { (void)n; if (invalid) s->freed++; return invalid; }
-static void dev_kfree_skb_any(struct sk_buff *s) { s->freed++; }
-static void netif_stop_queue(struct net_device *n) { n->stopped++; }
-'''
-xmit_checks = r'''
-int main(void) {
- struct xl x = {0}; struct xl_chan c = {.xl = &x}; struct net_device n = {.priv = &c};
- struct sk_buff a = {0}, b = {0}, d = {0}, e = {0};
- /* A listening channel drops the frame: nothing is queued, the queue keeps running. */
- c.can.ctrlmode = CAN_CTRLMODE_LISTENONLY;
- assert(xl_xmit(&a, &n) == NETDEV_TX_OK && a.freed == 1 && !c.queued);
- assert(n.stats.tx_dropped == 1 && !n.stopped);
- c.can.ctrlmode = 0;
- assert(xl_xmit(&b, &n) == NETDEV_TX_OK && !b.freed && c.queued == &b);
- assert(n.stats.tx_dropped == 1 && n.stopped == 1);
- assert(xl_xmit(&d, &n) == NETDEV_TX_BUSY && !d.freed && c.queued == &b);
- invalid = true;
- assert(xl_xmit(&e, &n) == NETDEV_TX_OK && e.freed == 1 && c.queued == &b);
- return 0;
-}
-'''
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)
-    for name, text in (('start', start_prefix + start + start_checks), ('xmit', xmit_prefix + xmit + xmit_checks)):
-        (path / f'{name}.c').write_text(text)
-        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', str(path / f'{name}.c'), '-o', str(path / name)], check=True)
-        subprocess.run([str(path / name)], check=True)
-print('PASS: bit timing and output mode commands, listen-only transmit drop, command failure propagation')
+    (path / 'start.c').write_text(start_prefix + start + start_checks)
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', str(path / 'start.c'), '-o', str(path / 'start')], check=True)
+    subprocess.run([str(path / 'start')], check=True)
+print('PASS: bit timing and output mode commands, command failure propagation')

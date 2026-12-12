@@ -1,8 +1,10 @@
 """Compile the actual receive-record handler with synthetic kernel stubs."""
-import pathlib, subprocess, tempfile
+import pathlib, re, subprocess, tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 source = (ROOT / "kernel/cancasexl.c").read_text()
 handler = source[source.index("static int record("):source.index("/* Validate entire transfer")]
+defines = "".join(re.findall(r"^#define XL_TX_(?:WINDOW|TAG) .*\n", source, re.M))
+assert defines.count("#define") == 2
 stub = r"""
 #include <stdint.h>
 #include <stdbool.h>
@@ -29,7 +31,11 @@ static void can_frame_set_cc_len(struct can_frame *f,u8 d,unsigned m) {
 }
 struct sk_buff { struct { long hwtstamp; } stamp; };
 struct net_device { struct { unsigned rx_over_errors,tx_bytes,tx_packets,rx_dropped,rx_packets,rx_bytes; } stats; void *priv; };
-struct xl_chan { struct net_device *net; struct { struct sk_buff *echo_skb[1]; unsigned ctrlmode; } can; bool active,closing,pending,pending_can_error; struct can_frame sent; };
+struct xl_chan { struct net_device *net; struct { struct sk_buff *echo_skb[XL_TX_WINDOW]; unsigned ctrlmode; } can; bool active,closing,pending_can_error; int txlock; unsigned tx_head,tx_tail; unsigned long deadline; struct can_frame sent[XL_TX_WINDOW]; };
+#define HZ 100
+static unsigned long jiffies;
+#define spin_lock_bh(l) ((void)(l))
+#define spin_unlock_bh(l) ((void)(l))
 struct usb_device { int dev; };
 struct xl { struct usb_device *usb; struct net_device *net[2]; };
 #define netdev_priv(n) ((struct xl_chan *)(n)->priv)
@@ -47,9 +53,10 @@ static struct sk_buff skb;
 static struct sk_buff *alloc_can_skb(struct net_device *n, struct can_frame **f) {
  (void)n; memset(&output,0,sizeof(output)); output.guard=0x12345678; *f=&output.frame; return &skb;
 }
-static unsigned can_get_echo_skb(struct net_device *n,int i,void *p) {
- (void)i;(void)p;struct xl_chan *c=n->priv;return c->sent.can_id & CAN_RTR_FLAG ? 0 : c->sent.len;
+static unsigned can_get_echo_skb(struct net_device *n,unsigned i,void *p) {
+ (void)p;struct xl_chan *c=n->priv;return c->sent[i].can_id & CAN_RTR_FLAG ? 0 : c->sent[i].len;
 }
+static unsigned get_unaligned_le16(const u8 *p) { return p[0]|p[1]<<8; }
 static unsigned get_unaligned_le32(const u8 *p) {
  return p[0]|p[1]<<8|p[2]<<16|(unsigned)p[3]<<24;
 }
@@ -75,12 +82,18 @@ int main(void) {
    assert(output.guard==0x12345678);
    assert(nets[ch].stats.rx_bytes-before==(rtr?0:len));
    for(unsigned i=0;i<8;i++) assert(output.frame.data[i]==(!rtr && i<len?0x5a:0));
-   /* Echo the DLC that the TX helper would actually put on the wire. */
-   c->sent=output.frame;c->pending=true;r[15]|=1;
-   r[14]=can_get_cc_dlc(&c->sent,c->can.ctrlmode);
-   assert(record(&x,r)==0);assert(!c->pending);
-   c->pending=true;r[14]=(r[14]+1)%16;
-   assert(record(&x,r)==-EPROTO);assert(c->pending);
+   /* Echo the DLC that the TX helper would actually put on the wire. The
+    * frame is the only open one; its slot moves through the ring. */
+   unsigned slot=c->tx_tail%XL_TX_WINDOW;
+   c->sent[slot]=output.frame;c->tx_head=c->tx_tail+1;r[15]|=1;
+   r[2]=(u8)slot;r[3]=XL_TX_TAG>>8;
+   r[14]=can_get_cc_dlc(&c->sent[slot],c->can.ctrlmode);
+   assert(record(&x,r)==0);assert(c->tx_head==c->tx_tail);
+   slot=c->tx_tail%XL_TX_WINDOW;
+   c->sent[slot]=output.frame;c->tx_head=c->tx_tail+1;r[2]=(u8)slot;
+   r[14]=(r[14]+1)%16;
+   assert(record(&x,r)==-EPROTO);assert(c->tx_head==c->tx_tail+1);
+   c->tx_head=c->tx_tail;
    tests++;
   }
  }
@@ -92,6 +105,6 @@ int main(void) {
 """
 with tempfile.TemporaryDirectory() as tmp:
     c=pathlib.Path(tmp)/"record.c"; exe=pathlib.Path(tmp)/"record"
-    c.write_text(stub+handler+cases)
+    c.write_text(defines+stub+handler+cases)
     subprocess.run(["cc","-std=gnu11","-Wall","-Wextra","-Werror","-fsanitize=undefined","-fno-sanitize-recover=all",str(c),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

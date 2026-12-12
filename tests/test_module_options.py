@@ -40,10 +40,10 @@ class ModuleOptionTests(unittest.TestCase):
         self.assertNotEqual(self.run_check(BASE,1).returncode,0)
 
     def test_unrelated_and_identical_optional_options(self):
-        self.assertEqual(self.run_check(BASE+'options other isolate_can_errors=1\noptions cancasexl fast_poll=Y\noptions cancasexl fast_poll=1\n').returncode,0)
+        self.assertEqual(self.run_check(BASE+'options other isolate_can_errors=1\noptions cancasexl std_filter=1,0\noptions cancasexl std_filter=1,0\n').returncode,0)
 
     def test_optional_conflict(self):
-        self.assertNotEqual(self.run_check(BASE+'options cancasexl fast_poll=0\noptions cancasexl fast_poll=1\n').returncode,0)
+        self.assertNotEqual(self.run_check(BASE+'options cancasexl std_filter=0,0\noptions cancasexl std_filter=1,0\n').returncode,0)
 
 if __name__ == '__main__':
     unittest.main()

@@ -23,10 +23,13 @@ struct net_device { struct xl_chan *priv; bool running; };
 #define spin_lock_irq(x) ((void)(x))
 #define spin_unlock_irq(x) ((void)(x))
 #define dev_info(...) ((void)0)
-static int drains, starts, stops, wakes, faults, drain_result, start_result, stop_result;
+static int drains, starts, stops, wakes, faults, opened, drain_result, start_result, stop_result;
 static int drain(struct xl *x) { (void)x; drains++; return drain_result; }
 static int start_hw(struct xl_chan *c) { (void)c; starts++; return start_result; }
-static int stop_hw(struct xl_chan *c) { (void)c; stops++; return stop_result; }
+/* A channel whose start was refused has taken no frame: no flush record. */
+static int stop_channel(struct xl_chan *c, bool flush) { (void)c; assert(!flush); stops++; return stop_result; }
+/* The transmit ring opens after the start and before the queue runs. */
+static void open_tx(struct xl_chan *c) { assert(c->active && starts == opened + 1 && wakes == opened); opened++; }
 static void fault_device(struct xl *x,int r) { (void)r; faults++; x->fault=true; }
 static void netif_wake_queue(struct net_device *n) { (void)n; wakes++; }
 '''
@@ -47,7 +50,7 @@ int main(void) {
  x.fault=false;
  assert(xl_set_mode(&n,CAN_MODE_START)==0);
  assert(c.active && c.can.state==CAN_STATE_ERROR_ACTIVE && wakes==1);
- assert(drains==1 && starts==1 && faults==0 && !c.bec_valid);
+ assert(drains==1 && starts==1 && faults==0 && !c.bec_valid && opened==1);
  assert(xl_set_mode(&n,CAN_MODE_START)==-EBUSY && starts==1);
  c.active=false; c.can.state=CAN_STATE_BUS_OFF; drain_result=-EIO;
  assert(xl_set_mode(&n,CAN_MODE_START)==-EIO && starts==1 && faults==1);
@@ -64,6 +67,8 @@ int main(void) {
  /* Only a USB error while stopping faults the device. */
  stop_result=-EIO;
  assert(xl_set_mode(&n,CAN_MODE_START)==-EINVAL && faults==3 && stops==3 && x.fault);
+ /* No failed restart opened the transmit ring. */
+ assert(opened==1 && wakes==1);
  return 0;
 }
 '''

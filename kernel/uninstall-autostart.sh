@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 [[ $EUID == 0 ]] || { echo 'Please run with sudo.' >&2; exit 1; }
+# Firmware image of the module. The directory goes only when it is empty.
+if [[ -d /lib/firmware/cancasexl && ! -L /lib/firmware/cancasexl ]]; then
+    rm -f /lib/firmware/cancasexl/cancasexl-8.7.16.bin
+    rmdir /lib/firmware/cancasexl 2>/dev/null || true
+fi
+# Service, udev rule and sleep hook of the versions up to 0.1.23.
 rm -f /usr/lib/systemd/system-sleep/cancasexl
 systemctl stop cancasexl-resume.service || true
 rm -f /etc/systemd/system/cancasexl-resume.service /run/cancasexl-suspended
@@ -45,4 +51,4 @@ if [[ -f /opt/cancasexl-autostart/.cancasexl-managed && ! -L /opt/cancasexl-auto
     fi
     rm -rf -- /opt/cancasexl-autostart
 fi
-echo 'Autostart removed. A loaded module remains active until manual unloading or reboot.'
+echo 'Driver files removed. A loaded module remains active until manual unloading or reboot.'

@@ -17,9 +17,10 @@ This can last indefinitely; administrative down/up aborts the pending send.
 RX-side errors alone do not suppress the TX receipt watchdog.
 
 A missing TX receipt without a TX-side CAN error stops only that channel after
-five seconds. Unknown controller/error status also stops only the affected
-channel. Failure of a USB stop command still escalates to a device-wide transport
-fault because the command stream is then uncertain.
+five seconds (from 0.2.2: the channel is restarted, see below). Unknown
+controller/error status also stops only the affected channel. Failure of a USB
+stop command still escalates to a device-wide transport fault because the
+command stream is then uncertain.
 
 Active, Warning, Passive and Bus-off firmware states are identified. A matched
 Windows CAN/USB short-circuit capture confirms Bus-off status 0x01 in tag 4.
@@ -124,3 +125,116 @@ at 500 kbit/s, using a CAN H/CAN L short circuit.
 
 This scope does not establish behavior for every bitrate, hardware revision,
 persistent physical fault, or timing race. Keep logs and captures outside the repository.
+
+## Refused settings (0.2.0)
+
+A firmware command has three outcomes: accepted, refused by the firmware with
+a complete answer, and USB or protocol error. Up to 0.1.23 a refusal counted
+as a transport fault and stopped both channels until the device was replugged.
+From 0.2.0 a refusal during channel start or restart stops only that channel
+again and returns `Invalid argument`; the device stays usable. USB and
+protocol errors keep the device-wide fault handling. The kernel log names the
+refused command: `command op=0x.. field=. refused by the firmware`.
+
+This path is covered by synthetic tests only (`tests/test_restart.py` and
+`tests/test_firmware_load.py` on the `testing` branch). It was not provoked on
+the device: the CAN core refuses settings outside the controller limits before
+they reach the firmware.
+
+## Open frames (0.2.1)
+
+From 0.2.1 up to 32 frames per channel are with the device at once. What the
+sections above say about the pending frame applies to all of them:
+
+- After a transmit-side CAN error the open frames stay with the controller and
+  the receipt deadline is suspended. The interface queue stays stopped once 32
+  frames are open. A later receipt continues the queue.
+- A missing receipt of the oldest open frame without a transmit-side CAN error
+  stops that channel after five seconds. Each receipt starts the deadline
+  again. From 0.2.2 the channel is restarted.
+- Interface down, bus-off, restrictive isolation and the receipt timeout end
+  all open frames. They count in `tx_dropped`. The channel stop empties the
+  transmit queue of the device as well (see README.md): no frame from before
+  the stop goes onto the bus after the next start or restart.
+
+Bus-off was provoked on the hardware with a short circuit between CAN-H and
+CAN-L while the channel sent at full rate, on both channels, with
+`restart-ms 0`: the channel reported bus-off 3 ms after the first error and
+stayed off; `ip link set ... type can restart` brought it back without a frame
+from before (README.md, validation of 0.2.1). Automatic restart with
+`restart-ms` above 0 and a channel taken down during a pending restart were
+not part of that run.
+
+## Overrun flag (observed with 0.2.1)
+
+Bit 7 of the channel byte of an event record marks lost events. Up to 0.2.1
+the driver counted it in `rx_over_errors` of the channel and treated it as a
+device fault:
+
+```
+RX record failed: endpoint=0x82 actual=460 offset=316 tag=0x02 error=-75
+transport/protocol fault -75; replug required (not classified as bus-off)
+```
+
+Seen once: both channels of one device on the same bus, sending at once at
+500 and 125 kbit/s. The flag came in a CAN error record 17 ms after the second
+channel had started; the last logged transmit error counter of the
+500 kbit/s channel was 32. A reload of the module 18 s and 54 s later failed
+(`probe with driver cancasexl failed with error -110`). A USB reset brought
+the device back; the module loaded the firmware again.
+
+The same state after a rejected receipt (counter-test without the flush
+record, both channels running at the fault): a reload 13 s later failed with
+-110. Four minutes later the firmware answered command 0x33 over usbfs. The
+event endpoint delivered 30068 bytes in ten seconds and did not run empty:
+the fault leaves both channels running. After a channel stop with the flush
+record for both channels (`XL_STOP_EXTRA=0e tools/usb_probe ... stop`, a
+tool on the `testing` branch) the module loaded without a USB reset and both
+channels exchanged frames.
+
+From 0.2.2 the flag is no device fault. The record that carries it is complete
+and is handled like any other; the flag counts in `rx_over_errors` and
+`rx_errors`, and sockets of a running channel get `CAN_ERR_CRTL` with
+`CAN_ERR_CRTL_RX_OVERFLOW`. What the device dropped is unknown. A dropped
+receipt shows at the next receipt, which does not fit the oldest open frame,
+or at the receipt deadline; both restart the channel.
+
+## Channel restart and device recovery (0.2.2)
+
+Three levels, each with its own limit:
+
+| Event | Reaction | Limit |
+|---|---|---|
+| receipt missing for five seconds without a transmit-side CAN error, or a receipt that does not fit the oldest open frame | channel restart: stop with queue flush, open frames dropped, start with the same settings, error frame `CAN_ERR_RESTARTED` (with `CAN_ERR_TX_TIMEOUT` after a missing receipt) | three restarts without a receipt in between, then stopped until down/up |
+| USB error, protocol error, failed command, USB reset from outside | device recovery: interfaces detached, firmware checked, runtime set up again or image loaded again after a USB reset, channels that ran started, error frame `CAN_ERR_RESTARTED` | three attempts within 60 seconds, then faulted |
+| attempts used up | faulted: `replug required` in the kernel log | `unbind` and `bind`, module reload or replug |
+
+Unchanged: a refused setting stops only its channel (0.2.0), bus-off stops the
+channel until the restart request (0.1.19), the restrictive policy stops the
+channel at the first CAN error, and after a transmit-side CAN error the open
+frames stay with the controller without a deadline.
+
+What an application sees of a recovery:
+
+- The carrier goes and comes back. The interface stays UP and keeps its
+  index, sockets stay bound.
+- Open frames count in `tx_dropped`, up to 32 per channel. The interface queue
+  stands during the recovery. Measured with both channels sending at full
+  rate: every frame the senders had handed over was confirmed or among the 32
+  dropped ones. Received frames of that time are lost.
+- One error frame `CAN_ERR_RESTARTED` per channel that ran, and the counter
+  `restarts` of that interface rises by one.
+- A channel that was DOWN stays DOWN. A channel that was bus-off stays bus-off;
+  a restart request during the recovery fails and must be repeated.
+- With the attempts used up the interfaces stay registered without carrier
+  until the driver is bound again.
+
+The times: 250 ms from the fault to the first attempt, one second between
+attempts. Measured from the fault to running channels: 0.44 s without a USB
+reset, 1.40 s with a USB reset by the driver, 2.36 s for a USB reset from
+outside (README.md, validation of 0.2.2).
+
+A channel whose frames cannot leave is restarted as well: with a second node
+that sends at another bit rate and keeps the bus busy, the channel got no
+receipt and reported no transmit error, and the receipt deadline restarted it
+every five seconds. The fourth time it stays stopped until down/up.

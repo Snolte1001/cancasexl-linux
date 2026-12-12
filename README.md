@@ -754,9 +754,18 @@ one run with the installed module:
   interface queue, whose `tx_queue_len` is 10. The queue holds one frame
   more: a frame the queue discipline had taken out when the driver stopped
   the queue goes back to it outside that limit (`dev_requeue_skb()` in
-  `net/sched/sch_generic.c`). The check allows 11 now; it has not run on the
-  device since. A bus check after the experiment passed.
+  `net/sched/sch_generic.c`). The check allows 11 now. A bus check after the
+  experiment passed.
 - The kernel log of the run contains no warning, no oops and no blocked task.
+- A later run of the sections `stop` and `busoff` with that check, installed
+  module. `tools/tx_window_test.py --only stop`: 84 checks, 0 failed, 9 to 10
+  frames in the interface queue per stop. `--only busoff`: 13 checks,
+  0 failed. Round 1 without bus-off and with three restarts as before, the
+  overrun flag once on channel 2, no device fault. Round 2 with bus-off of
+  the 125 kbit/s channel: of 92 frames the sender had handed over, 81 count
+  in `tx_dropped` and 11 were in the interface queue; restart on request, 200
+  frames per direction. The bus checks before and after passed; the kernel
+  log of this run contains no device fault, no recovery and no warning.
 
 Not covered: unplugging during a recovery attempt, a recovery with one channel
 bus-off, a restart request during a recovery, a USB error that is neither a

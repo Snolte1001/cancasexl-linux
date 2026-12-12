@@ -2,7 +2,8 @@
 
 Covered: xl_xmit with its completion, the receipt branch of record(), the
 transmit ring helpers, the channel stop with the queue flush, cancel_tx(),
-and bus-off and a halted channel with open frames.
+and bus-off and a halted channel with open frames. A receipt that does not
+fit marks the channel; the restart itself is in tests/test_recovery.py.
 """
 from pathlib import Path
 import re
@@ -18,6 +19,9 @@ halt = source[source.index('static int halt_channel('):source.index('/* Called b
 busoff = source[source.index('static int enter_bus_off('):source.index('static int controller_status(')]
 receipt =source[source.index('static int record('):source.index('/* Validate entire transfer')]
 xmit = source[source.index('/* Completion of a transmit URB.'):source.index('/* This device supports Classical CAN only')]
+# The fault injection of development builds is compiled out, as in the installed module.
+marker = '#else /* no fault injection */'
+hooks = source[source.index(marker) + len(marker):source.index('#endif /* XL_TEST */')]
 prefix = r'''
 #include <assert.h>
 #include <errno.h>
@@ -84,9 +88,11 @@ struct xl_chan {
  struct can_frame sent[XL_TX_WINDOW];
  unsigned tx_head, tx_tail; bool tx_open; unsigned long deadline;
  struct usb_anchor tx_urbs; int tx_status;
- bool active, closing, pending_can_error, bec_valid, diagnostic_armed;
+ bool active, closing, pending_can_error, bec_valid, diagnostic_armed, tx_resync;
+ unsigned tx_restarts;
 };
 struct xl { struct usb_device *usb; struct net_device *net[2]; bool dead, fault; u8 cmd[512], tx[24]; };
+#define rx_overrun(c) ((void)(c)->net->stats.rx_over_errors++)
 #define netdev_priv(n) ((struct xl_chan *)(n)->priv)
 static unsigned long jiffies;
 static int errors, warnings;
@@ -351,16 +357,23 @@ int main(void)
  assert(receipt(0) == 0 && tx_open_frames(c) == XL_TX_WINDOW - 1 && !n->stopped && wakes == 1);
  assert(by_wire[0]->echoed == 1 && by_wire[0]->stamp.hwtstamp == 1 && !c->can.echo_skb[0]);
  assert(c->deadline == 2000 + 5 * HZ && n->stats.tx_packets == 1 && n->stats.tx_bytes == 0);
- /* The receipt of the frame after the oldest: rejected, nothing changes. */
- assert(receipt(2) == -EPROTO && errors == 1 && tx_open_frames(c) == XL_TX_WINDOW - 1 && !by_wire[2]->echoed);
+ /* The receipt of the frame after the oldest: rejected, the ring stays as it is and the channel
+  * is marked for a restart by the worker. The transfer goes on: no error is returned. */
+ assert(receipt(2) == 0 && errors == 1 && c->tx_resync);
+ assert(tx_open_frames(c) == XL_TX_WINDOW - 1 && !by_wire[2]->echoed && n->stats.tx_packets == 1);
+ /* Until that restart every receipt is passed over, the fitting one as well. */
+ assert(receipt(1) == 0 && errors == 1 && tx_open_frames(c) == XL_TX_WINDOW - 1 && !by_wire[1]->echoed);
+ c->tx_resync = false;
  /* The tag of the oldest frame with other data, another identifier, another length. */
- memcpy(r, wire[1], 24); r[16] ^= 1; assert(record(&x, r) == -EPROTO);
- memcpy(r, wire[1], 24); r[10] ^= 1; assert(record(&x, r) == -EPROTO);
- memcpy(r, wire[1], 24); r[14] = 2; assert(record(&x, r) == -EPROTO);
+ memcpy(r, wire[1], 24); r[16] ^= 1; assert(record(&x, r) == 0 && c->tx_resync); c->tx_resync = false;
+ memcpy(r, wire[1], 24); r[10] ^= 1; assert(record(&x, r) == 0 && c->tx_resync); c->tx_resync = false;
+ memcpy(r, wire[1], 24); r[14] = 2; assert(record(&x, r) == 0 && c->tx_resync); c->tx_resync = false;
  /* The frame of the oldest slot under a foreign tag. */
- memcpy(r, wire[1], 24); r[2] = 0x06; assert(record(&x, r) == -EPROTO);
+ memcpy(r, wire[1], 24); r[2] = 0x06; assert(record(&x, r) == 0 && c->tx_resync); c->tx_resync = false;
  assert(errors == 5 && tx_open_frames(c) == XL_TX_WINDOW - 1 && !by_wire[1]->echoed && !by_wire[1]->freed);
- assert(receipt(1) == 0 && n->stats.tx_packets == 2 && n->stats.tx_bytes == 1);
+ /* A receipt that fits sets the count of restarts back. */
+ c->tx_restarts = 2;
+ assert(receipt(1) == 0 && n->stats.tx_packets == 2 && n->stats.tx_bytes == 1 && !c->tx_restarts && !c->tx_resync);
 
  /* The ring runs through its slots several times, 30 frames stay open. */
  for (i = 0; i < 200; i++) {
@@ -383,7 +396,13 @@ int main(void)
  for (i = 0; i < XL_TX_WINDOW; i++) assert(!c->can.echo_skb[i]);
  /* A receipt without an open frame. */
  errors = 0;
- assert(receipt(nwire - 1) == -EPROTO && errors == 1);
+ assert(receipt(nwire - 1) == 0 && errors == 1 && c->tx_resync);
+ c->tx_resync = false; errors = 0;
+ /* The overrun flag of the device: the record is handled all the same. */
+ send(n, 0x4a, 1, 7); complete_oldest(0);
+ memcpy(r, wire[nwire - 1], 24); r[1] |= 0x80; r[4] = 9;
+ assert(record(&x, r) == 0 && !tx_open_frames(c) && n->stats.rx_over_errors == 1 && !errors && !c->tx_resync);
+ assert(by_wire[nwire - 1]->echoed == 1);
 
  /* No memory for the URB or its buffer, no echo slot: the frame is dropped, nothing leaves. */
  base = nwire; dropped = n->stats.tx_dropped;
@@ -538,9 +557,9 @@ int main(void)
 '''
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp)
-    (path / 'tx.c').write_text(defines + prefix + ring + stop + halt + busoff + receipt + xmit + checks)
+    (path / 'tx.c').write_text(defines + prefix + hooks + ring + stop + halt + busoff + receipt + xmit + checks)
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
                     '-fno-sanitize-recover=all', str(path / 'tx.c'), '-o', str(path / 'tx')], check=True)
     subprocess.run([str(path / 'tx')], check=True)
-print('PASS: transmit window, slot tags, receipts in order, rejected receipts, failed and refused URBs, '
+print('PASS: transmit window, slot tags, receipts in order, rejected receipts, overrun flag, failed and refused URBs, '
       'channel stop with flush record, cancelled frames, bus-off and halt with open frames')

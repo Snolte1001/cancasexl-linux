@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hardware test for firmware loading and the driver life cycle (driver 0.2.0).
+"""Hardware test for firmware loading and the driver life cycle (driver 0.2.2).
 
 Run as root:
     device_test.py --dut can123456_1 can123456_2 --peer can0
@@ -9,6 +9,9 @@ bus and nothing else is connected. The script unloads and loads the module, unbi
 driver, resets the device on USB and offers wrong firmware images. It sends on the bus and leaves
 the interfaces DOWN. Other CANcase XL devices must be unplugged.
 
+Since 0.2.2 the driver stays bound during a USB reset and loads the firmware again by itself;
+the sections reset and image expect that. tools/recovery_test.py has the checks under traffic.
+
     --module PATH   use this cancasexl.ko with insmod instead of the installed module
     --image PATH    firmware image to use instead of /lib/firmware/cancasexl/cancasexl-8.7.16.bin
     --replug        also test the cold start: the script asks to unplug and replug the device
@@ -16,7 +19,9 @@ the interfaces DOWN. Other CANcase XL devices must be unplugged.
 """
 import argparse
 import fcntl
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -25,7 +30,7 @@ import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bittiming_listen_test import R, Frame, Port, configure, down, exchange, quiet, sample_frames  # noqa: E402
+from bittiming_listen_test import R, Frame, Port, configure, down, exchange, ip, quiet, sample_frames  # noqa: E402
 
 USBDEVFS_RESET = 0x5514
 DRIVER = "/sys/bus/usb/drivers/cancasexl"
@@ -35,8 +40,25 @@ LOADED = "firmware loaded from"
 RATE = 500000
 
 
+def restarts(iface):
+    """Restart counter of the CAN interface: bus-off restarts, channel restarts and recoveries."""
+    link = json.loads(ip("-details", "-statistics", "-json", "link", "show", iface))[0]
+    return link["linkinfo"]["info_xstats"]["restarts"]
+
+
+def is_up(iface):
+    with open(f"/sys/class/net/{iface}/flags") as f:
+        return bool(int(f.read(), 16) & 1)
+
+
+def ifindex(iface):
+    with open(f"/sys/class/net/{iface}/ifindex") as f:
+        return int(f.read())
+
+
 class Device:
-    """The USB device behind the two interfaces. The USB port path survives rebind, reset and replug."""
+    """The USB device behind the two interfaces. The USB port path survives rebind, reset and replug.
+    peer may be None: a test between the two channels of the device."""
 
     def __init__(self, duts, peer, module):
         self.duts, self.peer, self.module = duts, peer, module
@@ -74,6 +96,18 @@ class Device:
     def logged(self, text):
         return sum(text in line for line in self.log())
 
+    def matched(self, pattern):
+        return sum(bool(re.search(pattern, line)) for line in self.log())
+
+    def wait_log(self, text, timeout, count=1):
+        """True once the driver has logged text count times after the marker."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.logged(text) >= count:
+                return True
+            time.sleep(0.1)
+        return self.logged(text) >= count
+
     def show(self):
         for line in self.log()[-12:]:
             if "CAN error" not in line:
@@ -108,7 +142,7 @@ class Device:
             os.close(fd)
 
     def all_down(self):
-        for iface in self.duts + [self.peer]:
+        for iface in self.duts + ([self.peer] if self.peer else []):
             if os.path.isdir(f"/sys/class/net/{iface}"):
                 down(iface)
 
@@ -192,16 +226,27 @@ def section_rmmod(dev):
 
 
 def section_reset(dev):
-    print("== reset: USB reset while a channel runs; the RAM firmware is lost and the module loads it again")
+    print("== reset: USB reset while a channel runs; the RAM firmware is lost, the driver stays bound, "
+          "loads it again and starts the channel")
+    dut = dev.duts[0]
     dev.mark()
-    running_channel(dev, "reset", dev.duts[0])
+    running_channel(dev, "reset", dut)
+    index, count = [ifindex(d) for d in dev.duts], restarts(dut)
     dev.reset()
-    dev.wait(True, 20)
+    recovered = dev.wait_log("device recovered", 20)
     dev.show()
+    R.check("reset: device recovered", recovered)
+    R.check("reset: reset seen by the driver, one recovery attempt",
+            dev.logged("USB reset from outside") == 1 and dev.matched(r"recovery attempt \d+ of") == 1,
+            f"{dev.logged('USB reset from outside')} resets, {dev.matched(r'recovery attempt [0-9]+ of')} attempts")
     R.check("reset: firmware loaded by the module", dev.logged(LOADED) == 1, f"{dev.logged(LOADED)} downloads")
+    R.check("reset: the interfaces stay registered", dev.present() and [ifindex(d) for d in dev.duts] == index)
     if dev.present():
-        with open(f"/sys/class/net/{dev.duts[0]}/flags") as f:
-            R.check("reset: the channel is DOWN afterwards", not int(f.read(), 16) & 1)
+        R.check("reset: the channel is UP and counts a restart", is_up(dut) and restarts(dut) == count + 1,
+                f"up {is_up(dut)}, restarts {restarts(dut) - count}")
+        R.check("reset: the other channel stays DOWN", not is_up(dev.duts[1]))
+        R.check(f"reset: {dut} acknowledges again", acknowledged(dev))
+        down(dut)
     talk(dev, "after reset")
 
 
@@ -219,6 +264,13 @@ def set_search_path(path):
         f.write(path.encode() if path else b"\0")
 
 
+def hide_image(empty):
+    """No image for the firmware loader: neither in the search path nor installed."""
+    set_search_path(empty)
+    if os.path.exists(INSTALLED):
+        os.rename(INSTALLED, HIDDEN)
+
+
 def section_image(dev, image, work):
     print("== image: altered, truncated and missing firmware image")
     previous = search_path()
@@ -234,17 +286,18 @@ def section_image(dev, image, work):
         # The search path of the firmware loader comes before the installed image.
         set_search_path(os.path.join(work, "wrong"))
         dev.mark()
+        # Boot code is needed: without a driver the USB reset ends the firmware and nothing loads it again.
+        R.check("image: unbind accepted", dev.bind("unbind"))
         dev.reset()
         time.sleep(1)
+        R.check("image: bind with an altered image fails", not dev.bind())
         R.check("image: altered image refused", dev.logged("is not the image of firmware") == 1 and not dev.present())
         with open(wrong, "wb") as f:
             f.write(data[:1000])
         R.check("image: bind with a truncated image fails", not dev.bind())
         R.check("image: truncated image refused", dev.logged("bytes, expected") == 1 and not dev.present())
         os.remove(wrong)
-        set_search_path(empty)
-        if os.path.exists(INSTALLED):
-            os.rename(INSTALLED, HIDDEN)
+        hide_image(empty)
         R.check("image: bind without an image fails", not dev.bind())
         R.check("image: the message names the missing image", dev.logged("not available") == 1 and not dev.present())
         dev.show()
@@ -259,6 +312,30 @@ def section_image(dev, image, work):
     dev.show()
     R.check("image: firmware loaded by the module", dev.logged(LOADED) == 1)
     talk(dev, "correct image")
+
+    print("== image: USB reset of the bound device without an image; the recovery gives up, a bind with the image brings the device back")
+    try:
+        hide_image(empty)
+        dev.mark()
+        dev.reset()
+        given_up = dev.wait_log("are used up; replug required", 30)
+        dev.show()
+        failed = [dev.matched(rf"recovery attempt {k} failed") for k in (1, 2, 3)]
+        R.check("image: three recovery attempts fail without an image, then the device stays faulted",
+                given_up and failed == [1, 1, 1] and dev.logged("not available") == 3,
+                f"failed attempts {failed}, {dev.logged('not available')} times no image")
+        R.check("image: the interfaces stay registered", dev.present())
+    finally:
+        if os.path.exists(HIDDEN):
+            os.rename(HIDDEN, INSTALLED)
+        set_search_path(previous)
+    dev.mark()
+    R.check("image: unbind of the faulted device accepted", dev.bind("unbind"))
+    R.check("image: bind with the image accepted", dev.bind())
+    dev.wait(True, 20)
+    dev.show()
+    R.check("image: firmware loaded by the module after the bind", dev.logged(LOADED) == 1)
+    talk(dev, "after the faulted state")
 
 
 def section_replug(dev, timeout=600):

@@ -4,8 +4,8 @@ import subprocess
 import tempfile
 source = (Path(__file__).resolve().parents[1] / 'kernel/cancasexl.c').read_text()
 command = source[source.index('/* Three results. 0:'):source.index('static void setup_cmd(')]
-loading = source[source.index('/* Opcode 0x33 tells runtime firmware'):source.index('/* cold: the firmware was started by this probe')]
-setup = source[source.index('/* cold: the firmware was started by this probe'):source.index('static void release(struct xl *x)')]
+loading = source[source.index('/* Opcode 0x33 tells runtime firmware'):source.index('/* Events nobody read are read and dropped')]
+setup = source[source.index('/* cold: the firmware was started a moment ago'):source.index('static void release(struct xl *x)')]
 prefix = r'''
 #include <assert.h>
 #include <errno.h>
@@ -285,7 +285,8 @@ int main(void) {
  return 0;
 }
 '''
-# Runtime setup: the order of the commands with firmware found running and with firmware just started.
+# Runtime setup: the order of the commands with firmware found running and with firmware just started,
+# in the probe and in a recovery. The channel stop before it is in tests/test_recovery.py.
 setup_prefix = r'''
 #include <assert.h>
 #include <errno.h>
@@ -296,7 +297,8 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32;
 struct xl { u8 *cmd, *reply; u32 firmware[3]; };
 static u32 get_unaligned_le32(const u8 *p) { return p[0] | p[1] << 8 | p[2] << 16 | (u32)p[3] << 24; }
 static void put_unaligned_le32(u32 v, u8 *p) { for (int i = 0; i < 4; i++) p[i] = (u8)(v >> (8 * i)); }
-/* Every step is one entry: opcode, or 0x100 + n for the read functions, plus the channel in the high byte. */
+/* Every step is one entry: opcode, 0x100 + n for the read functions or 0x200 for the channel stop
+ * with the emptying of the queues, plus the channel in the high byte. */
 static unsigned seq[40], count, fail_at = ~0u;
 static int fail_with;
 static u32 version[3] = { 8, 7, 16 };
@@ -319,41 +321,54 @@ static int read_piggy(struct xl *x, unsigned ch) { (void)x; return step(0x100 | 
 static int read_identity(struct xl *x) { (void)x; return step(0x101); }
 static int read_licenses(struct xl *x) { (void)x; return step(0x102); }
 static int read_oem_licenses(struct xl *x) { (void)x; return step(0x103); }
+static int quiesce(struct xl *x) { (void)x; return step(0x200); }
 '''
 setup_checks = r'''
 #define CH1 0x10000
-static const unsigned head[] = { 0x33, 0x2a, 0x24, 0x100, 0x100 | CH1, 0x101, 0x102, 0x103, 0x05 | CH1, 0x31, 0x2a };
-static const unsigned warm[] = { 0x19, 0x23, 0x22, 0x19 | CH1, 0x23 | CH1, 0x22 | CH1 };
-static const unsigned fresh[] = { 0x23, 0x22, 0x23 | CH1, 0x22 | CH1 };
-static int run(struct xl *x, bool cold, unsigned at, int with)
+#define QUIESCE 0x200
+static int run(struct xl *x, bool cold, bool first, unsigned at, int with)
 {
  count = 0; fail_at = at; fail_with = with;
- return init_runtime(x, cold);
+ return init_runtime(x, cold, first);
 }
-static bool tail(const unsigned *want, unsigned n)
+/* The steps of one setup: query, timer, version; with firmware found running the channel stop;
+ * the two channel reports; in the probe identity and licenses; the rest and the channel setup. */
+static bool sequence(bool cold, bool first)
 {
- return count == 11 + n && !memcmp(seq, head, sizeof(head)) && !memcmp(seq + 11, want, n * sizeof(*want));
+ static const unsigned head[] = { 0x33, 0x2a, 0x24 };
+ static const unsigned reports[] = { 0x100, 0x100 | CH1 };
+ static const unsigned meta[] = { 0x101, 0x102, 0x103 };
+ static const unsigned rest[] = { 0x05 | CH1, 0x31, 0x2a, 0x23, 0x22, 0x23 | CH1, 0x22 | CH1 };
+ unsigned want[40], n = 0;
+ memcpy(want + n, head, sizeof(head)); n += 3;
+ if (!cold) want[n++] = QUIESCE;
+ memcpy(want + n, reports, sizeof(reports)); n += 2;
+ if (first) { memcpy(want + n, meta, sizeof(meta)); n += 3; }
+ memcpy(want + n, rest, sizeof(rest)); n += 7;
+ return count == n && !memcmp(seq, want, n * sizeof(*want));
 }
 int main(void) {
  static u8 cmd[512], reply[512];
  struct xl x = { .cmd = cmd, .reply = reply };
- /* Firmware found running: both channels are stopped first. */
- assert(run(&x, false, ~0u, 0) == 0 && tail(warm, 6));
+ /* Probe with firmware found running: channels stopped and queues emptied before the channel reports. */
+ assert(run(&x, false, true, ~0u, 0) == 0 && sequence(false, true) && count == 16);
  assert(x.firmware[0] == 8 && x.firmware[1] == 7 && x.firmware[2] == 16);
- /* Firmware started by this probe: no channel stop. */
- assert(run(&x, true, ~0u, 0) == 0 && tail(fresh, 4));
- /* A refused channel stop does not end the setup, on either channel. */
- assert(run(&x, false, 0x19, -EBADE) == 0 && tail(warm, 6));
- assert(run(&x, false, 0x19 | CH1, -EBADE) == 0 && tail(warm, 6));
- /* A USB error does, and so does a refusal of any other command. */
- assert(run(&x, false, 0x19, -EIO) == -EIO && count == 12);
- assert(run(&x, false, 0x23, -EBADE) == -EBADE && count == 13);
- assert(run(&x, true, 0x22 | CH1, -EBADE) == -EBADE && count == 15);
- assert(run(&x, true, 0x2a, -EBADE) == -EBADE && count == 2);
- assert(run(&x, true, 0x31, -EBADE) == -EBADE && count == 10);
- /* Another firmware version is not set up. */
+ /* Probe with firmware started a moment ago: no channel stop. */
+ assert(run(&x, true, true, ~0u, 0) == 0 && sequence(true, true) && count == 15);
+ /* Recovery: identity and licenses are not read again. */
+ assert(run(&x, false, false, ~0u, 0) == 0 && sequence(false, false) && count == 13);
+ assert(run(&x, true, false, ~0u, 0) == 0 && sequence(true, false) && count == 12);
+ /* A failing step ends the setup: the channel stop, a channel report, a refused command. */
+ assert(run(&x, false, true, QUIESCE, -ETIMEDOUT) == -ETIMEDOUT && count == 4);
+ assert(run(&x, false, true, 0x100 | CH1, -ETIMEDOUT) == -ETIMEDOUT && count == 6);
+ assert(run(&x, false, false, 0x23, -EBADE) == -EBADE && count == 10);
+ assert(run(&x, false, true, 0x23, -EBADE) == -EBADE && count == 13);
+ assert(run(&x, true, true, 0x22 | CH1, -EBADE) == -EBADE && count == 15);
+ assert(run(&x, true, true, 0x2a, -EBADE) == -EBADE && count == 2);
+ assert(run(&x, true, true, 0x31, -EBADE) == -EBADE && count == 10);
+ /* Another firmware version is not set up and no channel is touched. */
  version[2] = 17;
- assert(run(&x, false, ~0u, 0) == -EPROTO && count == 3);
+ assert(run(&x, false, true, ~0u, 0) == -EPROTO && count == 3);
  return 0;
 }
 '''
@@ -366,4 +381,4 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(flags + [str(path / f'{name}.c'), '-o', str(path / name)], check=True)
         subprocess.run([str(path / name)], check=True)
 print('PASS: firmware state, repeated query, image check, boot identity, download packets, start, '
-      'reset after a missing answer, command results, runtime setup')
+      'reset after a missing answer, command results, runtime setup in the probe and in a recovery')

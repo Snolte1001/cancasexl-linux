@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hardware test for the transmit window and the transmit queue flush (driver 0.2.1).
+"""Hardware test for the transmit window and the transmit queue flush (driver 0.2.1 and later).
 
 Run as root:
     tx_window_test.py --dut can123456_1 can123456_2
@@ -26,9 +26,12 @@ Enter. After `ip link set ... type can restart` no frame from before may be on t
 one per channel.
 
 `--only busoff` is a separate experiment: both channels send at once, one at 125 kbit/s and one
-at 500 kbit/s, until one of them is bus-off. With firmware 8.7.16 this ended after 17 ms in an
-event record with the overrun flag, which the driver treats as a device fault; a reload of the
-module failed with -110 until a USB reset.
+at 500 kbit/s, until one of them is bus-off. With firmware 8.7.16 the device sets the overrun flag
+of an event record on that way. Up to 0.2.1 the driver treated the flag as a device fault and a
+reload of the module failed with -110 until a USB reset. From 0.2.2 the flag is counted. Seen in
+one of two rounds: no bus-off within 15 s; the 500 kbit/s channel stays error-passive without an
+acknowledge, the 125 kbit/s channel gets no receipt and is restarted at its receipt deadline every
+five seconds. Such a round is skipped.
 """
 import argparse
 import errno
@@ -410,11 +413,13 @@ def section_stop(duts, rate=500000, rounds=6):
             # tx_packets: receipts the driver took. The network core drops the echo of a receipt
             # that arrives after the interface left the running state, so fewer reach the socket.
             # tx_dropped: the open frames of the driver and the frames the sender handed over
-            # while the interface went down. The rest was in the interface queue.
+            # while the interface went down. The rest was in the interface queue, which the
+            # network core empties without a count. It holds tx_queue_len frames and one more:
+            # a frame taken out while the driver stopped the queue goes back outside that limit.
             unconfirmed, queued = received - d["tx_packets"], sent - d["tx_packets"] - d["tx_dropped"]
             R.check(f"{name}: every sent frame confirmed, dropped or in the interface queue",
                     confirmed <= d["tx_packets"] and 0 <= unconfirmed <= WINDOW
-                    and unconfirmed <= d["tx_dropped"] and 0 <= queued <= qlen,
+                    and unconfirmed <= d["tx_dropped"] and 0 <= queued <= qlen + 1,
                     f"sent {sent}: tx_packets +{d['tx_packets']}, tx_dropped +{d['tx_dropped']}, {queued} in the queue of {qlen}; "
                     f"{unconfirmed} on the bus without receipt, {d['tx_packets'] - confirmed} echoes after the stop began")
             a.close()
@@ -473,8 +478,15 @@ def section_busoff(duts, rounds=2):
             d = delta(counters(victim), before[victim])
             R.check(f"{name}: {victim} reports bus-off", flagged and state(victim) == "BUS-OFF",
                     f"error frame with bus-off: {flagged}, state {state(victim)}, {len(stream.errors)} error frames")
-            R.check(f"{name}: open frames of {victim} counted as dropped", 0 < d["tx_dropped"] <= WINDOW,
-                    f"tx_packets +{d['tx_packets']}, tx_dropped +{d['tx_dropped']}")
+            # As in the stop section: tx_dropped has the open frames and the frames the sender handed
+            # over after bus-off; the interface queue held tx_queue_len frames and one more at most.
+            with open(f"/sys/class/net/{victim}/tx_queue_len") as f:
+                qlen = int(f.read())
+            queued = stream.sent - d["tx_packets"] - d["tx_dropped"]
+            R.check(f"{name}: every frame {victim} sent is confirmed, dropped or in the interface queue",
+                    stream.echo_count == d["tx_packets"] and d["tx_dropped"] >= 1 and 0 <= queued <= qlen + 1,
+                    f"sent {stream.sent}: tx_packets +{d['tx_packets']}, tx_dropped +{d['tx_dropped']}, "
+                    f"{queued} in the queue of {qlen}")
             a.close()
             b.close()
             a = b = None
@@ -593,11 +605,12 @@ def section_short(duts, wait, victims, rate=500000):
                     f"sent {sent}, received {received}, confirmed {confirmed}, {b.rx_repeats} repeated on the bus"
                     + (f", {b.rx_bad[0]}" if b.rx_bad else "") + (f", {a.echo_bad[0]}" if a.echo_bad else ""))
             # As in the stop section: the open frames of the driver count in tx_dropped, with them the
-            # frames the sender handed over after the interface lost its carrier.
+            # frames the sender handed over after the interface lost its carrier; the interface queue
+            # held tx_queue_len frames and one more at most.
             unconfirmed, queued = received - d["tx_packets"], sent - d["tx_packets"] - d["tx_dropped"]
             R.check(f"{name}: open frames dropped, every sent frame confirmed, dropped or in the interface queue",
                     confirmed == d["tx_packets"] and d["tx_dropped"] >= 1 and 0 <= unconfirmed <= WINDOW
-                    and unconfirmed <= d["tx_dropped"] and 0 <= queued <= qlen,
+                    and unconfirmed <= d["tx_dropped"] and 0 <= queued <= qlen + 1,
                     f"sent {sent}: tx_packets +{d['tx_packets']}, tx_dropped +{d['tx_dropped']}, {queued} in the queue of {qlen}; "
                     f"{unconfirmed} on the bus without receipt")
             print(f">>> {name}: bus-off reached. REMOVE THE SHORT, then press Enter (goes on after {wait:.0f} s)", flush=True)

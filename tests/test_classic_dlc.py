@@ -5,6 +5,9 @@ source = (ROOT / "kernel/cancasexl.c").read_text()
 handler = source[source.index("static int record("):source.index("/* Validate entire transfer")]
 defines = "".join(re.findall(r"^#define XL_TX_(?:WINDOW|TAG) .*\n", source, re.M))
 assert defines.count("#define") == 2
+# The fault injection of development builds is compiled out, as in the installed module.
+marker = "#else /* no fault injection */"
+hooks = source[source.index(marker) + len(marker):source.index("#endif /* XL_TEST */")]
 stub = r"""
 #include <stdint.h>
 #include <stdbool.h>
@@ -31,7 +34,7 @@ static void can_frame_set_cc_len(struct can_frame *f,u8 d,unsigned m) {
 }
 struct sk_buff { struct { long hwtstamp; } stamp; };
 struct net_device { struct { unsigned rx_over_errors,tx_bytes,tx_packets,rx_dropped,rx_packets,rx_bytes; } stats; void *priv; };
-struct xl_chan { struct net_device *net; struct { struct sk_buff *echo_skb[XL_TX_WINDOW]; unsigned ctrlmode; } can; bool active,closing,pending_can_error; int txlock; unsigned tx_head,tx_tail; unsigned long deadline; struct can_frame sent[XL_TX_WINDOW]; };
+struct xl_chan { struct net_device *net; struct { struct sk_buff *echo_skb[XL_TX_WINDOW]; unsigned ctrlmode; } can; bool active,closing,pending_can_error,tx_resync; int txlock; unsigned tx_head,tx_tail,tx_restarts; unsigned long deadline; struct can_frame sent[XL_TX_WINDOW]; };
 #define HZ 100
 static unsigned long jiffies;
 #define spin_lock_bh(l) ((void)(l))
@@ -41,6 +44,7 @@ struct xl { struct usb_device *usb; struct net_device *net[2]; };
 #define netdev_priv(n) ((struct xl_chan *)(n)->priv)
 #define dev_err(dev, ...) ((void)(dev))
 #define diagnostic_record(c,r) ((void)(c),(void)(r))
+#define rx_overrun(c) ((void)(c)->net->stats.rx_over_errors++)
 #define can_error(c,r) (0)
 #define controller_status(c,r) (0)
 #define skb_hwtstamps(s) (&(s)->stamp)
@@ -92,8 +96,9 @@ int main(void) {
    slot=c->tx_tail%XL_TX_WINDOW;
    c->sent[slot]=output.frame;c->tx_head=c->tx_tail+1;r[2]=(u8)slot;
    r[14]=(r[14]+1)%16;
-   assert(record(&x,r)==-EPROTO);assert(c->tx_head==c->tx_tail+1);
-   c->tx_head=c->tx_tail;
+   /* A receipt with another DLC: the frame stays open, the channel is marked for a restart. */
+   assert(record(&x,r)==0);assert(c->tx_head==c->tx_tail+1 && c->tx_resync);
+   c->tx_head=c->tx_tail;c->tx_resync=false;
    tests++;
   }
  }
@@ -105,6 +110,6 @@ int main(void) {
 """
 with tempfile.TemporaryDirectory() as tmp:
     c=pathlib.Path(tmp)/"record.c"; exe=pathlib.Path(tmp)/"record"
-    c.write_text(defines+stub+handler+cases)
+    c.write_text(defines+stub+hooks+handler+cases)
     subprocess.run(["cc","-std=gnu11","-Wall","-Wextra","-Werror","-fsanitize=undefined","-fno-sanitize-recover=all",str(c),"-o",str(exe)],check=True)
     subprocess.run([str(exe)],check=True)

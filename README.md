@@ -1,7 +1,7 @@
 # CANcase XL Linux driver
 
 Experimental native SocketCAN driver for the Vector CANcase XL (USB 1248:1001).
-Kernel module version: **0.2.1**. Firmware: **8.7.16**.
+Kernel module version: **0.2.2**. Firmware: **8.7.16**.
 
 ## Branches
 
@@ -246,11 +246,13 @@ parameters `managed_handoff` and `bind_target` no longer exist.
   did not reach the device: the kernel log showed `hardware stop failed`
   and the channel kept acknowledging on the bus until the device was unplugged.
 - After a USB reset the device is back in boot code. The next probe loads the
-  firmware again; the interfaces come back DOWN.
+  firmware again; the interfaces come back DOWN. From 0.2.2 the driver stays
+  bound and a running channel runs again (see 0.2.2 below).
 - A setting the firmware refuses with a complete answer no longer stops the
   device: `ip link set ... up` fails with `Invalid argument`, the channel stays
   DOWN, the other channel keeps running. USB and protocol errors still stop
-  both channels until the device is replugged.
+  both channels until the device is replugged (up to 0.2.1; from 0.2.2 the
+  driver recovers the device).
 - System sleep: the module has no suspend callbacks. The kernel releases such a
   driver before suspend and probes again after resume, so the interfaces are
   DOWN afterwards as before.
@@ -360,6 +362,7 @@ frames per channel wait for their receipt.
   identifier, DLC and data of the oldest open frame. Anything else is a
   protocol fault as before, the kernel message is
   `TX receipt rejected: channel=. open=. expected_tag=. received_tag=. ...`.
+  From 0.2.2 it restarts the channel instead.
 - The interface queue stops at 32 open frames and continues with the next
   receipt.
 - The worker thread receives, watches the receipt deadline and runs the
@@ -368,7 +371,8 @@ frames per channel wait for their receipt.
   again with each receipt. After a transmit-side CAN error the open frames
   stay with the controller, as before (see [ERROR_MODES.md](ERROR_MODES.md)).
 - A transmit URB that fails stops the device like any other USB error:
-  `USB TX failed: channel=. endpoint=0x0. status=.`.
+  `USB TX failed: channel=. endpoint=0x0. status=.`. From 0.2.2 the recovery
+  follows.
 
 ### Transmit queue flush
 
@@ -507,3 +511,274 @@ simulated USB core and echo ring: full window, slot tags, receipts in order,
 rejected receipts, failed and refused URBs, the flush record in the stop
 sequence, open frames at bus-off. The second compiles the worker thread: a
 failed transmit URB, the receipt deadline, polling while frames are open.
+
+## Restart and recovery without replugging (0.2.2)
+
+Up to 0.2.1 a missing receipt stopped the channel until down/up, and every USB
+or protocol error stopped both channels until the device was replugged. From
+0.2.2 the driver brings the channel or the device back by itself. Interfaces,
+sockets and settings stay; frames and events of the time in between are lost.
+
+### Channel restart
+
+- The receipt of the oldest open frame is missing for five seconds, or a
+  receipt does not fit the oldest open frame: the channel is stopped with the
+  queue flush and started again with its settings. The open frames count in
+  `tx_dropped`. Sockets get an error frame with `CAN_ERR_RESTARTED`, after a
+  missing receipt together with `CAN_ERR_TX_TIMEOUT`, and the counter
+  `restarts` of the interface rises (`ip -details -statistics link show`).
+- Three restarts without a receipt in between are the limit. When a fourth one
+  is due the channel stays stopped until down/up, as it did up to 0.2.1 at the
+  first missing receipt. A receipt, interface up and a bus-off restart begin
+  the count again.
+- After a transmit-side CAN error the receipt deadline stays suspended as
+  before: a frame nobody acknowledges restarts nothing.
+- The overrun flag of an event record (bit 7 of the channel byte) no longer
+  faults the device. It counts in `rx_over_errors` and `rx_errors`; sockets of
+  a running channel get `CAN_ERR_CRTL` with `CAN_ERR_CRTL_RX_OVERFLOW`. A
+  receipt lost that way ends in the channel restart above.
+
+### Device recovery
+
+A USB error, a protocol error and a USB reset from outside fault the device.
+Both interfaces are detached: no carrier, the interface queue stands. The
+worker thread then brings the device back:
+
+1. 250 ms after the fault it reads away answers to earlier commands and asks
+   the firmware with command 0x33.
+2. The firmware answers: both channels are stopped, their transmit queues
+   emptied, the event endpoint is read until it stays empty and the runtime is
+   set up again.
+3. No answer, or step 2 failed: USB reset, then the image is loaded and
+   started as in the probe. After a USB reset from outside the boot code
+   answers already and the image is loaded without a further reset.
+4. The channels that ran are started with their settings and both interfaces
+   are attached. Sockets of a started channel get `CAN_ERR_RESTARTED`, its
+   counter `restarts` rises.
+
+A failed attempt is repeated after one second. Three attempts within 60
+seconds are allowed, successful ones included. The next fault within that time
+leaves the device faulted: `3 recovery attempts within 60 s are used up;
+replug required`. From there `unbind` and `bind`, a reload of the module or
+replugging bring the device back.
+
+The driver has the callbacks `pre_reset` and `post_reset`: the USB core no
+longer unbinds it for a USB reset. The interfaces stay registered with their
+index and a channel that ran runs again once the firmware is loaded.
+
+An unplugged device is not recovered. Its transfers fail before the hub
+reports the unplugging, so the kernel log has the fault line with
+`recovery follows` first; the disconnect ends the recovery and removes the
+interfaces.
+
+The probe uses step 2 as well when it finds the firmware running. Up to 0.2.1
+a module reload after a fault with running channels ended with
+`probe ... failed with error -110`: nobody had read the event endpoint and the
+channel report of command 4 did not arrive (see
+[ERROR_MODES.md](ERROR_MODES.md)).
+
+### Changed behaviour
+
+- A fault no longer ends in `replug required` at once. An application sees the
+  carrier go and come back, loses the open frames and the received frames of
+  the time in between and gets `CAN_ERR_RESTARTED` on the channels that ran.
+  The interface queue stands while the interface is detached.
+- After a USB reset a running channel is UP and runs again. Up to 0.2.1 the
+  interfaces were registered anew and DOWN.
+- The counter `restarts` counts bus-off restarts, channel restarts and
+  recoveries.
+- A channel that is bus-off keeps that state through a recovery. A restart
+  request that arrives while the device is faulted fails; it must be repeated
+  after the recovery.
+- A missing firmware image shows at the recovery as well: three failed
+  attempts, then the faulted state. `unbind` and `bind` with the image in
+  place bring the device back.
+- `rmmod` and `unbind` of a faulted device do not stop its channels, as
+  before. The next probe stops them.
+
+### Kernel messages
+
+| Kernel message | Meaning |
+|---|---|
+| `channel N restarted: TX receipt timeout (restart K of 3 without a receipt)` | receipt missing for five seconds, channel restarted |
+| `TX receipt rejected: channel=N ...` and `channel N restarted: TX receipt rejected (...)` | a receipt did not fit the oldest open frame, channel restarted |
+| `channel N stopped: TX receipt timeout; down/up required` | fourth restart due without a receipt in between |
+| `channel N: overrun flag, the device lost events` | the device dropped events, rate limited |
+| `transport/protocol fault E (not classified as bus-off); recovery follows` | device fault, E is the error code |
+| `USB reset from outside` | reset through usbfs or the USB core, the firmware is gone |
+| `recovery attempt K of 3` | attempt begins |
+| `recovery without a USB reset failed: E` | step 2 failed, USB reset follows |
+| `recovery: USB reset` | reset by the driver |
+| `channel N started again` | channel ran before the fault and runs again |
+| `device recovered` | attempt succeeded |
+| `recovery attempt K failed: E` | next attempt one second later |
+| `3 recovery attempts within 60 s are used up; replug required` | faulted until unbind/bind, module reload or replug |
+| `no report of channel N within 2 s after command 4` | channel report missing during the runtime setup |
+| `the event endpoint did not run empty within 2 s` | events kept coming after both channels were stopped |
+
+### Fault injection for tests
+
+`make XL_TEST=1` in `kernel/` builds a module with the writable parameter
+`test_fault`; `modinfo` shows `test_build: fault injection` for it. The DKMS
+build and a plain `make` do not contain it. `tools/recovery_test.py` writes
+the codes:
+
+| Code | Effect |
+|---|---|
+| 11, 12 | the next receipt of channel 1 or 2 is dropped |
+| 21, 22 | every receipt of channel 1 or 2 is dropped until another value is written |
+| 50 | device fault |
+| 51 | device fault, and the recovery without a USB reset fails |
+| 52 | device fault, and every recovery attempt fails |
+| 60 | the recovery attempts made so far are forgotten |
+
+### Validation
+
+Hardware as for 0.2.1. One run with builds loaded by `insmod` while 0.2.1
+stayed installed: the build with fault injection for
+`tools/recovery_test.py` and `tools/device_test.py`, the build without it for
+the rest. Then the update and one run with the installed module.
+
+Builds loaded with `insmod`:
+
+`tools/recovery_test.py` (new), both channels of the device on one bus, build
+with fault injection: 243 checks, 0 failed.
+
+- One receipt dropped after a single frame, on both channels: restart 5.0 s
+  later with `CAN_ERR_RESTARTED` and `CAN_ERR_TX_TIMEOUT`. The frame was on
+  the bus, is not confirmed and counts in `tx_dropped`. The same sockets
+  transfer 200 frames per direction afterwards.
+- One receipt dropped in a stream at full rate: the next receipt is rejected
+  and the channel restarts 20 ms after the injection. The sender goes on with
+  the same socket at 3604 and 3619 frames/s. Of 5525 and 5552 sent frames 32
+  each count in `tx_dropped` and all others are confirmed; 4 of the 32 had
+  been on the bus.
+- Every receipt dropped: restarts after 5, 10 and 15 s, each with its error
+  frame; after 20.1 s the channel stops with `down/up required` and the other
+  channel stays error-active. Four full windows, 128 frames, reached the other
+  channel in order and none was confirmed. Down and up bring the channel back.
+- Device fault while both channels send to each other at full rate: recovered
+  0.44 s after the fault without a USB reset (the attempt itself 0.18 s). With
+  that way failing: USB reset by the driver, image loaded, recovered after
+  1.40 s. USB reset through usbfs: recovered 2.36 s after the reset began. In
+  all three cases both interfaces keep index and state UP, each socket gets
+  one error frame `CAN_ERR_RESTARTED`, `restarts` rises by one per channel and
+  both senders go on with the same sockets at the rate from before, 2150
+  frames/s per direction. Per channel the 32 open frames count in
+  `tx_dropped`; every other frame the senders had handed over is confirmed.
+  Confirmed and received frames have one gap each.
+- Three faults within a minute are recovered as attempts 1 to 3; the fourth
+  leaves the device faulted. With every attempt failing the device is faulted
+  3.9 s after the fault. In both cases the interfaces stay registered, and
+  `unbind` followed by `bind` brings the device back without a USB reset and
+  without a download: 200 frames per direction, both controllers error-active.
+
+`tools/device_test.py` with the sections reload, unbind, rmmod, reset and
+image, build with fault injection: 112 checks, 0 failed.
+
+- USB reset with one channel UP: the driver stays bound and the channel runs
+  again 2.3 s after the reset began. Both interfaces keep their index, the
+  other channel stays DOWN, the channel acknowledges frames of the foreign
+  controller again and counts one restart.
+- Altered, truncated and missing image at the `bind` of a device in boot code:
+  refused as before.
+- USB reset of the bound device without an image: three failed attempts one
+  second apart, then the faulted state with both interfaces registered.
+  `unbind` and `bind` with the image in place load the firmware; both channels
+  exchange frames with the foreign controller.
+
+Build without fault injection:
+
+- `tools/recovery_test.py --only usbreset`: 31 checks, 0 failed, recovered
+  2.34 s after the reset began.
+- `tools/tx_window_test.py`: 292 checks, 0 failed. 3610 and 3618 frames/s at
+  500 kbit/s, 5998 and 6000 frames/s at 1 Mbit/s; both channels at once 4318
+  and 7457 frames/s on the bus; `tx_dropped` 146 to 192 per stop under load.
+- `tools/tx_window_test.py --only busoff`, both channels sending at once at
+  500 and 125 kbit/s, two rounds. Round 1, channel 2 at 125 kbit/s: one event
+  record with the overrun flag 22 ms after the second channel had started,
+  counted in `rx_over_errors` of channel 2, no device fault. No bus-off within
+  15 s: the 500 kbit/s channel stayed error-passive without an acknowledge,
+  the 125 kbit/s channel got no receipt and was restarted at its receipt
+  deadline three times. Round 2, channel 1 at 125 kbit/s: that channel was
+  bus-off 13 ms after the second channel had started; restart on request, 200
+  frames per direction afterwards, both controllers error-active. One check of
+  the script failed in round 2: it allowed 32 dropped frames and found 77, the
+  open frames and those the sender had handed over after bus-off. The check
+  now counts as the stop section does. A bus check after the experiment
+  passed.
+- Before the first module load of the run both channels got a channel stop
+  with the flush record through usbfs although neither ran: the firmware
+  answered afterwards and the module registered both interfaces.
+- The kernel log of the run contains no warning, no oops and no blocked task.
+
+Update from 0.2.1 with `kernel/install-autostart.sh`, device unplugged, then
+one run with the installed module:
+
+- `cancasexl/0.2.2` is the only DKMS version of the module; source and build
+  of 0.2.1 are removed, other DKMS modules unchanged. The installed module has
+  the `srcversion` of the build tested before, no `test_build` entry and no
+  parameter `test_fault`.
+- Cold start after plugging in: the system loads the module, the module loads
+  the firmware, both interfaces are registered 0.9 s after enumeration.
+- Unplugged while both channels sent to each other at full rate
+  (`tools/recovery_test.py --only unplug`, new section): the first failed
+  transfer faults the device, the kernel reports the disconnect 83 ms later,
+  no recovery attempt begins, both senders end and the interfaces are removed.
+  Plugged in again: cold start as above, 200 frames per direction. 17 checks,
+  0 failed.
+- Bus-off by a short circuit between CAN-H and CAN-L while the channel sent at
+  full rate (`tools/tx_window_test.py --only short`), one round per channel:
+  bus-off reported, the other channel error-passive, the channel stays
+  bus-off without a restart request, no frame from before on the bus after
+  the restart, 200 frames per direction. 35 checks, 0 failed.
+- `tools/tx_window_test.py`: 293 checks, 0 failed. 3647 and 3649 frames/s at
+  500 kbit/s, 6042 and 6052 frames/s at 1 Mbit/s; both channels at once 4318
+  and 7619 frames/s on the bus; `tx_dropped` 141 to 172 per stop under load.
+- `tools/timestamp_test.py` in both directions and `tools/rtr_loadtest.py` at
+  1000 and 3000 frames/s: passed.
+- `tools/bittiming_listen_test.py`: 366 checks, 0 failed.
+- The kernel log of these four tools contains no restart, no recovery and no
+  fault.
+- `tools/recovery_test.py --only usbreset`: 32 checks, 0 failed, recovered
+  2.34 s after the reset began.
+- `tools/device_test.py`: 112 checks, 0 failed. The installed image is
+  unchanged afterwards.
+- `tools/tx_window_test.py --only busoff`: as before. One record with the
+  overrun flag 18 ms after the second channel had started, counted on
+  channel 2, no device fault. Round 1 without bus-off and with three restarts
+  of the 125 kbit/s channel at its receipt deadline; round 2 with bus-off of
+  the 125 kbit/s channel after 13 ms, restart on request, 200 frames per
+  direction. One check of the script failed in round 2 again: of 93 frames
+  the sender had handed over, 82 count in `tx_dropped` and 11 were in the
+  interface queue, whose `tx_queue_len` is 10. The queue holds one frame
+  more: a frame the queue discipline had taken out when the driver stopped
+  the queue goes back to it outside that limit (`dev_requeue_skb()` in
+  `net/sched/sch_generic.c`). The check allows 11 now; it has not run on the
+  device since. A bus check after the experiment passed.
+- The kernel log of the run contains no warning, no oops and no blocked task.
+
+Not covered: unplugging during a recovery attempt, a recovery with one channel
+bus-off, a restart request during a recovery, a USB error that is neither a
+reset nor an unplugging (the other faults were injected), a setting refused
+while a channel is started again, automatic restart after bus-off
+(`restart-ms` above 0), a boot of the host with the device attached, system
+sleep, other firmware versions.
+
+Synthetic checks:
+```sh
+python3 tests/test_recovery.py
+python3 tests/test_worker_stop.py
+python3 tests/test_tx_window.py
+python3 tests/test_firmware_load.py
+```
+The first is new. It compiles the fault handler, the channel restart, the
+overrun handler, the recovery and the reset callbacks against a simulated
+device and records the order of their steps: restart with its limit, refused
+and failed restart, recovery with and without USB reset, failing attempts,
+the limit of three attempts and its window, an unplugged device, a reset from
+outside before and during a recovery; and the channel stop with the reading
+of the event endpoint before the runtime setup. The others were extended: the
+worker waits for the time of an attempt and for the end of a reset from
+outside, a receipt that does not fit marks the channel instead of faulting
+the device, and the runtime setup differs between probe and recovery.

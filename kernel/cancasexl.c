@@ -5,6 +5,10 @@
  *
  * The device starts in boot code and keeps its firmware in RAM. The probe
  * loads the image with request_firmware() when the boot code answers.
+ *
+ * A device fault detaches both interfaces and the worker brings the device
+ * back: without a USB reset while the firmware answers, with a reset and a
+ * new firmware load otherwise (recover_device).
  */
 #include <linux/module.h>
 #include <linux/usb.h>
@@ -54,6 +58,15 @@ enum { XL_RUNTIME, XL_BOOTCODE };
  * the one the vendor driver sends, the low byte carries the ring slot.
  */
 #define XL_TX_TAG 0x0100
+/* Channel restarts after a missing or wrong receipt, counted until the next
+ * receipt arrives. The channel stays stopped when one more is due.
+ */
+#define XL_TX_RESTARTS 3
+/* Recovery attempts after a device fault. A further fault within the window
+ * leaves the device faulted until it is replugged or bound again.
+ */
+#define XL_RECOVER_ATTEMPTS 3
+#define XL_RECOVER_SECONDS 60
 struct xl;
 #define DIAG_VARIANTS 32
 #define DIAG_STATES 256
@@ -80,7 +93,10 @@ struct xl_chan {
  unsigned long deadline; /* receipt of the oldest open frame */
  struct usb_anchor tx_urbs;
  int tx_status; /* first failed transmit URB, set by its completion */
+ bool tx_resync; /* a receipt did not fit: the worker restarts the channel */
+ unsigned int tx_restarts; /* channel restarts since the last receipt */
  bool active;
+ bool resume; /* ran when the device faulted: the recovery starts it again */
  bool closing; /* serialized with restart and RX by io */
  bool pending_can_error; /* confirmed TX-side CAN error for the oldest open frame */
  bool diagnostic_armed;
@@ -91,6 +107,7 @@ struct xl_chan {
 };
 struct xl {
  struct usb_device *usb;
+ struct usb_interface *intf;
  u32 serial, article, firmware[3];
  u8 license_key[8], license_mask[32];
  bool licenses_valid, oem_valid;
@@ -100,8 +117,16 @@ struct xl {
  struct task_struct *thread;
  struct mutex io; /* commands, RX parsing, echo ownership and channel transitions */
  bool dead, fault, ready;
+ bool recover; /* fault with a recovery by the worker pending or running */
+ bool reset_pending; /* between xl_pre_reset() and xl_post_reset() */
+ bool self_reset; /* USB reset by the worker: the reset callbacks stand back */
+ unsigned long recover_at; /* earliest time of the next attempt */
+ unsigned long recover_since; /* first attempt of the current window */
+ unsigned int recover_attempts;
  u8 *cmd, *reply, *rx, *tx; /* heap buffers required for USB DMA */
 };
+static int drain(struct xl *x);
+static void recover_device(struct xl *x);
 /* Restrictive fallback: stop the affected channel on its first CAN error. */
 static bool isolate_can_errors;
 module_param(isolate_can_errors, bool, 0444);
@@ -119,6 +144,42 @@ MODULE_PARM_DESC(diagnose_channel, "Bounded raw CAN error diagnosis: 0=off, 1/2=
 static unsigned int std_filter[2];
 module_param_array(std_filter, uint, NULL, 0444);
 MODULE_PARM_DESC(std_filter, "Experimental standard RX profiles ch1,ch2: 0=all, 1=0x123, 2=0x120-0x12f");
+
+#ifdef XL_TEST
+/* Development builds only (make XL_TEST=1): provokes the faults that
+ * tools/recovery_test.py checks the restart and the recovery with. A written
+ * code acts once, 21 and 22 until another value is written.
+ */
+static unsigned int test_fault;
+module_param(test_fault, uint, 0644);
+MODULE_PARM_DESC(test_fault, "Test build: 11/12 drop the next receipt of channel 1/2, 21/22 drop all receipts, 50 device fault, 51 the same and the recovery without reset fails, 52 the same and every attempt fails, 60 forget the attempts made");
+MODULE_INFO(test_build, "fault injection");
+static unsigned int test_recovery; /* 50 to 52 while that fault is handled */
+static bool test_take(unsigned int code)
+{
+ if (READ_ONCE(test_fault) != code) return false;
+ WRITE_ONCE(test_fault, 0);
+ return true;
+}
+#define test_holds(code) (READ_ONCE(test_fault) == (code))
+static int test_device_fault(void)
+{
+ unsigned int code;
+ for (code = 50; code <= 52; code++)
+  if (test_take(code)) { test_recovery = code; return -EIO; }
+ return 0;
+}
+#define test_soft_fails() (test_recovery == 51)
+#define test_attempt_fails() (test_recovery == 52)
+#define test_recovery_done() ((void)(test_recovery = 0))
+#else /* no fault injection */
+#define test_take(code) false
+#define test_holds(code) false
+#define test_device_fault() 0
+#define test_soft_fails() false
+#define test_attempt_fails() false
+#define test_recovery_done() ((void)0)
+#endif /* XL_TEST */
 
 static void standard_bitmap(u8 *bitmap, unsigned int profile, bool on)
 {
@@ -285,18 +346,17 @@ static void block_tx(struct xl_chan *c)
  * channel stop. The device answers with a record of the same tag on the event
  * endpoint; record() passes over it.
  */
-static int flush_tx(struct xl_chan *c)
+static int flush_tx(struct xl *x, unsigned int ch)
 {
- struct xl *x = c->xl;
  int ret, actual = 0;
  if (x->dead || x->fault)
   return -ENODEV;
- memset(x->tx, 0, 24); x->tx[0] = 0x0e; x->tx[1] = c->index;
- ret = usb_bulk_msg(x->usb, usb_sndbulkpipe(x->usb, 3 + c->index), x->tx, 24, &actual, 2000);
+ memset(x->tx, 0, 24); x->tx[0] = 0x0e; x->tx[1] = ch;
+ ret = usb_bulk_msg(x->usb, usb_sndbulkpipe(x->usb, 3 + ch), x->tx, 24, &actual, 2000);
  if (!ret && actual != 24) ret = -EIO;
  if (ret)
   dev_err(&x->usb->dev, "transmit queue flush failed: channel=%u endpoint=0x%02x status=%d actual=%d expected=24\n",
-          c->index + 1, 3 + c->index, ret, actual);
+          ch + 1, 3 + ch, ret, actual);
  return ret;
 }
 /* io held. flush: the channel was started. A channel whose start the
@@ -311,7 +371,7 @@ static int stop_channel(struct xl_chan *c, bool flush)
  put_unaligned_le32(9, x->cmd + 4);
  ret = command(x, 8, 6);
  if (!ret) ret = simple(x, 0x19, c->index, 4);
- if (!ret && flush) ret = flush_tx(c);
+ if (!ret && flush) ret = flush_tx(x, c->index);
  if (!ret) ret = filter(x, c->index, false);
  return ret;
 }
@@ -363,19 +423,31 @@ static void cancel_tx(struct xl_chan *c)
  spin_unlock_bh(&c->txlock);
  c->net->stats.tx_dropped += n;
 }
+/* io held. The device takes no further command and both interfaces are
+ * detached; sockets and settings stay. The worker brings the device back
+ * (recover_device) and starts the channels that ran. With the attempts used
+ * up the state stays as it is left here.
+ */
 static void fault_device(struct xl *x, int err)
 {
  unsigned int i;
  x->fault = true;
- dev_err(&x->usb->dev, "transport/protocol fault %d; replug required (not classified as bus-off)\n", err);
  for (i = 0; i < 2; i++) {
   struct xl_chan *c = netdev_priv(x->net[i]);
+  if (c->active && !c->closing) c->resume = true;
   netif_device_detach(c->net);
   netif_carrier_off(c->net);
   cancel_tx(c);
   c->active = false;
-  c->can.state = CAN_STATE_STOPPED;
+  c->tx_resync = false;
+  c->pending_can_error = false;
+  /* A bus-off channel keeps its state: its restart is still due. */
+  if (c->can.state != CAN_STATE_BUS_OFF) c->can.state = CAN_STATE_STOPPED;
  }
+ if (x->recover) return; /* raised by a recovery attempt: the worker goes on */
+ x->recover = true;
+ x->recover_at = jiffies + msecs_to_jiffies(250);
+ dev_err(&x->usb->dev, "transport/protocol fault %d (not classified as bus-off); recovery follows\n", err);
 }
 /* io held. The firmware refused a setting of the channel start: the device
  * stays usable. The channel goes back to its stopped state; only a USB error
@@ -420,6 +492,66 @@ static int diagnostic_tick(struct xl_chan *c)
  cancel_tx(c);
  c->can.state = CAN_STATE_STOPPED;
  dev_info(&c->xl->usb->dev, "diagnostic ch%u window ended; stopped (not classified as bus-off)\n", c->index + 1);
+ return 0;
+}
+
+/* io held, worker only: drain() reads the event endpoint. The receipt of the
+ * oldest open frame is missing or does not fit its frame. The channel is
+ * stopped, the open frames end as dropped, events on their way are read and
+ * the channel starts again with its settings. Sockets stay as they are and
+ * get an error frame. After XL_TX_RESTARTS restarts without a receipt in
+ * between the channel stays stopped.
+ */
+static int restart_channel(struct xl_chan *c, const char *reason, bool timeout)
+{
+ struct xl *x = c->xl;
+ struct can_frame *cf;
+ struct sk_buff *skb;
+ unsigned long flags;
+ int ret;
+ c->tx_resync = false;
+ if (c->tx_restarts >= XL_TX_RESTARTS) return halt_channel(c, reason);
+ netif_tx_disable(c->net);
+ ret = stop_hw(c);
+ if (ret) return ret;
+ c->active = false;
+ cancel_tx(c);
+ c->pending_can_error = false;
+ c->diagnostic_armed = false;
+ ret = drain(x);
+ if (!ret) ret = start_hw(c);
+ if (ret == -EBADE) {
+  start_refused(c);
+  if (x->fault) return -EIO;
+  netif_carrier_off(c->net);
+  c->can.state = CAN_STATE_STOPPED;
+  dev_warn(&x->usb->dev, "channel %u stopped: %s, restart refused; down/up required\n",
+           c->index + 1, reason);
+  return 0;
+ }
+ if (ret) {
+  /* Device fault: the recovery starts the channel. */
+  c->resume = true;
+  return ret;
+ }
+ spin_lock_irqsave(&c->berr_lock, flags);
+ c->bec_valid = false;
+ spin_unlock_irqrestore(&c->berr_lock, flags);
+ c->tx_restarts++;
+ c->can.can_stats.restarts++;
+ c->active = true;
+ c->can.state = CAN_STATE_ERROR_ACTIVE;
+ open_tx(c);
+ skb = alloc_can_err_skb(c->net, &cf);
+ if (skb) {
+  cf->can_id |= CAN_ERR_RESTARTED;
+  if (timeout) cf->can_id |= CAN_ERR_TX_TIMEOUT;
+  c->net->stats.rx_packets++; c->net->stats.rx_bytes += CAN_ERR_DLC;
+  netif_rx(skb);
+ } else c->net->stats.rx_dropped++;
+ netif_wake_queue(c->net);
+ dev_warn(&x->usb->dev, "channel %u restarted: %s (restart %u of %u without a receipt)\n",
+          c->index + 1, reason, c->tx_restarts, XL_TX_RESTARTS);
  return 0;
 }
 
@@ -601,6 +733,27 @@ static u64 xl_timestamp_ns(const u8 *r)
  return (ticks * 125) >> 1;
 }
 
+/* Bit 7 of the channel byte: the device lost events before this record. The
+ * record itself is complete and is handled like any other. A lost receipt
+ * shows at the next receipt or at the receipt deadline; the channel is
+ * restarted there.
+ */
+static void rx_overrun(struct xl_chan *c)
+{
+ struct can_frame *cf;
+ struct sk_buff *skb;
+ c->net->stats.rx_over_errors++;
+ c->net->stats.rx_errors++;
+ dev_warn_ratelimited(&c->xl->usb->dev, "channel %u: overrun flag, the device lost events\n", c->index + 1);
+ if (!c->active || c->closing) return;
+ skb = alloc_can_err_skb(c->net, &cf);
+ if (!skb) { c->net->stats.rx_dropped++; return; }
+ cf->can_id |= CAN_ERR_CRTL;
+ cf->data[1] = CAN_ERR_CRTL_RX_OVERFLOW;
+ c->net->stats.rx_packets++; c->net->stats.rx_bytes += CAN_ERR_DLC;
+ netif_rx(skb);
+}
+
 static int record(struct xl *x, const u8 *r)
 {
  struct xl_chan *c;
@@ -614,7 +767,7 @@ static int record(struct xl *x, const u8 *r)
   return -EPROTO;
  }
  c = netdev_priv(x->net[ch]);
- if (r[1] & 0x80) { c->net->stats.rx_over_errors++; return -EOVERFLOW; }
+ if (r[1] & 0x80) rx_overrun(c);
  diagnostic_record(c, r);
  if (r[0] == 2) return can_error(c, r);
  if (r[0] == 4) return controller_status(c, r);
@@ -638,6 +791,10 @@ static int record(struct xl *x, const u8 *r)
    */
   unsigned int slot, open;
   struct can_frame sent;
+  /* After a receipt that did not fit, the following ones belong to a ring
+   * the worker is about to drop.
+   */
+  if (c->tx_resync || test_take(11 + ch) || test_holds(21 + ch)) return 0;
   spin_lock_bh(&c->txlock);
   open = c->tx_head - c->tx_tail;
   slot = c->tx_tail % XL_TX_WINDOW;
@@ -651,7 +808,9 @@ static int record(struct xl *x, const u8 *r)
            ch + 1, open, XL_TX_TAG | slot, get_unaligned_le16(r + 2), sent.can_id, id,
            can_get_cc_dlc(&sent, c->can.ctrlmode), r[14],
            !!((id & CAN_RTR_FLAG) || !memcmp(sent.data, r + 16, len)));
-   return -EPROTO;
+   /* The worker restarts the channel after this transfer. */
+   c->tx_resync = true;
+   return 0;
   }
   /* The CAN echo helper delivers requested TX timestamps to MSG_ERRQUEUE.
    * Set the stamp before it consumes the echo skb.
@@ -665,6 +824,7 @@ static int record(struct xl *x, const u8 *r)
   netif_wake_queue(c->net);
   spin_unlock_bh(&c->txlock);
   c->pending_can_error = false;
+  c->tx_restarts = 0;
  } else {
   skb = alloc_can_skb(c->net, &cf);
   if (!skb) { c->net->stats.rx_dropped++; return 0; }
@@ -774,7 +934,7 @@ static int worker(void *arg)
   int ret = 0;
   bool idle = false, tx_busy = false;
   mutex_lock(&x->io);
-  if (x->dead || x->fault) {
+  if (x->dead || (x->fault && !x->recover)) {
    mutex_unlock(&x->io);
    /* Stay alive until kthread_stop(): xl_disconnect() always stops this
     * thread, and stopping a kthread that already returned is a
@@ -787,6 +947,16 @@ static int worker(void *arg)
    continue;
   }
   if (!x->ready) { mutex_unlock(&x->io); msleep(10); continue; }
+  if (x->fault) {
+   /* fault_device() left the recovery to this thread. */
+   bool due = !x->reset_pending && time_after_eq(jiffies, x->recover_at);
+   if (due) recover_device(x);
+   mutex_unlock(&x->io);
+   if (!due) msleep(20);
+   continue;
+  }
+  if (test_take(60)) x->recover_attempts = 0;
+  ret = test_device_fault();
   for (i = 0; i < 2 && !ret; i++) {
    struct xl_chan *c = netdev_priv(x->net[i]);
    bool open, late;
@@ -808,9 +978,16 @@ static int worker(void *arg)
    if (!open) continue;
    diagnostic_arm(c);
    if (late && (isolate_can_errors || !c->pending_can_error))
-    ret = halt_channel(c, "TX receipt timeout");
+    ret = restart_channel(c, "TX receipt timeout", true);
   }
   if (!ret) { ret = receive(x, 1); idle = ret == 0; if (ret > 0) ret = 0; }
+  /* A receipt that did not fit its frame: record() left the restart to here. */
+  for (i = 0; i < 2 && !ret; i++) {
+   struct xl_chan *c = netdev_priv(x->net[i]);
+   if (!c->tx_resync) continue;
+   if (c->active && !c->closing) ret = restart_channel(c, "TX receipt rejected", false);
+   else c->tx_resync = false;
+  }
   if (ret) fault_device(x, ret);
   /* count=0 does not imply an idle device: receipts can still be on their
    * way. Keep polling while a channel has open frames that the controller
@@ -859,6 +1036,7 @@ static int xl_open(struct net_device *net)
   if (diagnostic_channel(c))
    dev_info(&x->usb->dev, "diagnostic ch%u begin\n", c->index + 1);
   c->pending_can_error = false;
+  c->tx_resync = false; c->tx_restarts = 0;
   c->active = true; c->can.state = CAN_STATE_ERROR_ACTIVE;
   open_tx(c);
   netif_carrier_on(net); netif_start_queue(net);
@@ -891,6 +1069,7 @@ static int xl_set_mode(struct net_device *net, enum can_mode mode)
  spin_unlock_irq(&c->berr_lock);
  c->pending_can_error = false;
  c->diagnostic_armed = false;
+ c->tx_resync = false; c->tx_restarts = 0;
  c->active = true;
  c->can.state = CAN_STATE_ERROR_ACTIVE;
  open_tx(c);
@@ -915,6 +1094,7 @@ static int xl_stop(struct net_device *net)
  mutex_lock(&x->io);
  if (!x->dead && !x->fault && c->active) ret = stop_hw(c);
  c->active = false;
+ c->resume = false;
  cancel_tx(c);
  if (!ret && !x->dead && !x->fault) ret = drain(x);
  if (ret) fault_device(x, ret);
@@ -1153,6 +1333,7 @@ static int read_piggy(struct xl *x, unsigned int channel)
   }
   if (found) return 0;
  } while (time_before(jiffies, deadline));
+ dev_err(&x->usb->dev, "no report of channel %u within 2 s after command 4\n", channel + 1);
  return -ETIMEDOUT;
 }
 /* All attributes are immutable probe-time snapshots; show() performs no USB I/O. */
@@ -1419,12 +1600,51 @@ static int prepare_firmware(struct xl *x, bool *cold)
  dev_info(&x->usb->dev, "firmware loaded from %s\n", XL_FIRMWARE);
  return 0;
 }
-/* cold: the firmware was started by this probe and no channel runs, so the
- * channel stop 0x19 is left out; firmware started a moment ago was seen to
- * refuse it. With firmware found running, a refused stop means the channel
- * does not run.
+/* Events nobody read are read and dropped until the endpoint stays empty:
+ * those of channels that ran on without a reader and the answers to the
+ * flush records.
  */
-static int init_runtime(struct xl *x, bool cold)
+static int discard_events(struct xl *x)
+{
+ unsigned long until = jiffies + msecs_to_jiffies(2000);
+ unsigned int quiet = 0;
+ do {
+  int actual = 0;
+  int ret = usb_bulk_msg(x->usb, usb_rcvbulkpipe(x->usb, 2), x->rx, RX_SIZE, &actual, 20);
+  if (ret && ret != -ETIMEDOUT) {
+   dev_err(&x->usb->dev, "reading the event endpoint empty failed: %d\n", ret);
+   return ret;
+  }
+  /* A transfer with count 0 carries no event. */
+  if (actual > 4 || (actual == 4 && get_unaligned_le32(x->rx))) quiet = 0;
+  else if (++quiet == 3) return 0;
+ } while (time_before(jiffies, until));
+ dev_err(&x->usb->dev, "the event endpoint did not run empty within 2 s\n");
+ return -ETIMEDOUT;
+}
+/* Firmware found running: a channel may still run, with frames in its
+ * transmit queue and with events nobody read. Seen after a device fault with
+ * both channels running: the report of command 4 did not arrive and the next
+ * probe ended with -110. Both channels are stopped and their transmit queues
+ * emptied, then the event endpoint is read empty. A refused stop means the
+ * channel does not run.
+ */
+static int quiesce(struct xl *x)
+{
+ unsigned int i;
+ int ret = 0;
+ for (i = 0; i < 2 && !ret; i++) {
+  ret = simple(x, 0x19, i, 4);
+  if (ret == -EBADE) ret = 0;
+  if (!ret) ret = flush_tx(x, i);
+ }
+ return ret ? ret : discard_events(x);
+}
+/* cold: the firmware was started a moment ago and no channel runs, so the
+ * channel stop is left out; such firmware was seen to refuse it. first: the
+ * probe; identity and licenses are read once.
+ */
+static int init_runtime(struct xl *x, bool cold, bool first)
 {
  unsigned int i;
  int ret = simple(x, 0x33, 0, 2);
@@ -1436,19 +1656,20 @@ static int init_runtime(struct xl *x, bool cold)
  if (get_unaligned_le32(x->reply + 4) != 8 || get_unaligned_le32(x->reply + 8) != 7 ||
      get_unaligned_le32(x->reply + 12) != 16) return -EPROTO;
  for (i = 0; i < 3; i++) x->firmware[i] = get_unaligned_le32(x->reply + 4 + 4*i);
+ if (!cold) { ret = quiesce(x); if (ret) return ret; }
  for (i = 0; i < 2; i++) { ret = read_piggy(x, i); if (ret) return ret; }
- ret = read_identity(x); if (ret) return ret;
- ret = read_licenses(x); if (ret) return ret;
- ret = read_oem_licenses(x); if (ret) return ret;
+ if (first) {
+  ret = read_identity(x); if (ret) return ret;
+  ret = read_licenses(x); if (ret) return ret;
+  ret = read_oem_licenses(x); if (ret) return ret;
+ }
  ret = simple(x, 5, 1, 4);
  if (!ret) ret = simple(x, 0x31, 0, 8);
  if (ret) return ret;
  setup_cmd(x, 0x2a, 0); put_unaligned_le32(250, x->cmd + 4);
  ret = command(x, 8, 6);
  for (i = 0; i < 2 && !ret; i++) {
-  if (!cold) ret = simple(x, 0x19, i, 4);
-  if (ret == -EBADE) ret = 0;
-  if (!ret) ret = simple(x, 0x23, i, 12);
+  ret = simple(x, 0x23, i, 12);
   if (!ret) ret = filter(x, i, false);
  }
  return ret;
@@ -1457,6 +1678,189 @@ static void release(struct xl *x)
 {
  kfree(x->cmd); kfree(x->reply); kfree(x->rx); kfree(x->tx);
  usb_put_dev(x->usb); kfree(x);
+}
+/* Recovery after a device fault. Worker only, io held.
+ *
+ * While the firmware answers: both channels are stopped, their transmit
+ * queues and the event endpoint emptied and the runtime is set up again
+ * (init_runtime with firmware found running). When the firmware does not
+ * answer or that way fails: USB reset. The reset ends the RAM firmware, the
+ * boot code answers and the image is loaded as in the probe.
+ *
+ * The interfaces stay registered on both ways, sockets and settings stay. A
+ * channel that ran is started again and reports CAN_ERR_RESTARTED. Frames
+ * and events of the time in between are lost.
+ */
+
+/* Answers to commands of the time before the fault are read away. */
+static void discard_replies(struct xl *x)
+{
+ int actual, tries;
+ for (tries = 0; tries < 8; tries++)
+  if (usb_bulk_msg(x->usb, usb_rcvbulkpipe(x->usb, 1), x->reply, 512, &actual, 100)) break;
+}
+/* The USB reset and the configuration request after the firmware start need
+ * the device lock. An unbind holds it while it waits for io:
+ * usb_lock_device_for_reset() gives up then.
+ */
+static int reload_firmware(struct xl *x, bool reset, bool *cold)
+{
+ int ret = usb_lock_device_for_reset(x->usb, x->intf);
+ if (ret) return ret;
+ x->self_reset = true;
+ if (reset) {
+  dev_info(&x->usb->dev, "recovery: USB reset\n");
+  ret = usb_reset_device(x->usb);
+  if (ret) dev_err(&x->usb->dev, "USB reset failed: %d\n", ret);
+ }
+ if (!ret) ret = prepare_firmware(x, cold);
+ x->self_reset = false;
+ usb_unlock_device(x->usb);
+ return ret;
+}
+static int recover_once(struct xl *x)
+{
+ bool cold = false;
+ int state, ret;
+ x->fault = false;
+ discard_replies(x);
+ state = query_firmware(x);
+ ret = state == XL_RUNTIME && !test_soft_fails() ? init_runtime(x, false, false) : -ENXIO;
+ if (ret) {
+  if (state == XL_RUNTIME)
+   dev_warn(&x->usb->dev, "recovery without a USB reset failed: %d\n", ret);
+  x->fault = false;
+  ret = reload_firmware(x, state != XL_BOOTCODE, &cold);
+  if (!ret) ret = init_runtime(x, cold, false);
+ }
+ if (!ret && test_attempt_fails()) ret = -EIO;
+ return ret;
+}
+/* The runtime is set up and both channels are stopped: those that ran when
+ * the device faulted are started, then both interfaces are attached.
+ */
+static int resume_channels(struct xl *x)
+{
+ unsigned int i;
+ for (i = 0; i < 2; i++) {
+  struct xl_chan *c = netdev_priv(x->net[i]);
+  unsigned long flags;
+  int ret;
+  if (!c->resume) continue;
+  ret = start_hw(c);
+  if (ret == -EBADE) {
+   start_refused(c);
+   if (x->fault) return -EIO;
+   c->resume = false;
+   dev_warn(&x->usb->dev, "channel %u not started again: setting refused; down/up required\n",
+            c->index + 1);
+   continue;
+  }
+  if (ret) return ret;
+  spin_lock_irqsave(&c->berr_lock, flags);
+  c->bec_valid = false;
+  spin_unlock_irqrestore(&c->berr_lock, flags);
+  c->tx_restarts = 0;
+  c->diagnostic_armed = false;
+  c->active = true;
+  c->can.state = CAN_STATE_ERROR_ACTIVE;
+  open_tx(c);
+ }
+ for (i = 0; i < 2; i++) {
+  struct xl_chan *c = netdev_priv(x->net[i]);
+  struct can_frame *cf;
+  struct sk_buff *skb;
+  if (!c->resume) {
+   netif_device_attach(c->net);
+   continue;
+  }
+  c->resume = false;
+  c->can.can_stats.restarts++;
+  netif_carrier_on(c->net);
+  netif_device_attach(c->net);
+  skb = alloc_can_err_skb(c->net, &cf);
+  if (skb) {
+   cf->can_id |= CAN_ERR_RESTARTED;
+   c->net->stats.rx_packets++; c->net->stats.rx_bytes += CAN_ERR_DLC;
+   netif_rx(skb);
+  } else c->net->stats.rx_dropped++;
+  dev_info(&x->usb->dev, "channel %u started again\n", c->index + 1);
+ }
+ return 0;
+}
+/* Called by the worker once x->recover_at has passed. A failed attempt is
+ * followed by the next one a second later; with the attempts of the window
+ * used up the device stays faulted, as it did up to 0.2.1 after any fault.
+ */
+static void recover_device(struct xl *x)
+{
+ unsigned int i;
+ int ret;
+ if (x->usb->state == USB_STATE_NOTATTACHED) {
+  /* Unplugged: the disconnect follows. */
+  x->recover_at = jiffies + HZ;
+  return;
+ }
+ if (!x->recover_attempts || time_after(jiffies, x->recover_since + XL_RECOVER_SECONDS * HZ)) {
+  x->recover_since = jiffies;
+  x->recover_attempts = 0;
+ }
+ if (x->recover_attempts >= XL_RECOVER_ATTEMPTS) {
+  x->fault = true;
+  x->recover = false;
+  for (i = 0; i < 2; i++) {
+   struct xl_chan *c = netdev_priv(x->net[i]);
+   c->resume = false;
+  }
+  test_recovery_done();
+  dev_err(&x->usb->dev, "%u recovery attempts within %u s are used up; replug required\n",
+          XL_RECOVER_ATTEMPTS, XL_RECOVER_SECONDS);
+  return;
+ }
+ x->recover_attempts++;
+ dev_info(&x->usb->dev, "recovery attempt %u of %u\n", x->recover_attempts, XL_RECOVER_ATTEMPTS);
+ ret = recover_once(x);
+ if (!ret) ret = resume_channels(x);
+ if (ret) {
+  dev_err(&x->usb->dev, "recovery attempt %u failed: %d\n", x->recover_attempts, ret);
+  fault_device(x, ret);
+  x->recover_at = jiffies + HZ;
+  return;
+ }
+ x->recover = false;
+ test_recovery_done();
+ dev_info(&x->usb->dev, "device recovered\n");
+}
+/* A USB reset from outside: usbfs or the USB core. With these two callbacks
+ * the driver stays bound and the interfaces stay registered. The reset ends
+ * the RAM firmware, so the device counts as faulted from here on and the
+ * worker loads the firmware again after xl_post_reset(). A reset by the
+ * worker itself and one during the probe need nothing here.
+ */
+static int xl_pre_reset(struct usb_interface *intf)
+{
+ struct xl *x = usb_get_intfdata(intf);
+ if (!x || x->self_reset) return 0;
+ mutex_lock(&x->io);
+ if (!x->dead && (!x->fault || x->recover)) {
+  dev_info(&x->usb->dev, "USB reset from outside\n");
+  x->reset_pending = true;
+  fault_device(x, -ECONNRESET);
+ }
+ mutex_unlock(&x->io);
+ return 0;
+}
+static int xl_post_reset(struct usb_interface *intf)
+{
+ struct xl *x = usb_get_intfdata(intf);
+ if (!x || x->self_reset) return 0;
+ mutex_lock(&x->io);
+ if (x->reset_pending) {
+  x->reset_pending = false;
+  x->recover_at = jiffies + msecs_to_jiffies(250);
+ }
+ mutex_unlock(&x->io);
+ return 0;
 }
 static int xl_probe(struct usb_interface *intf, const struct usb_device_id *id)
 {
@@ -1493,14 +1897,14 @@ static int xl_probe(struct usb_interface *intf, const struct usb_device_id *id)
  if (endpoints != 31) return -ENODEV;
  x = kzalloc(sizeof(*x), GFP_KERNEL);
  if (!x) return -ENOMEM;
- x->usb = usb_get_dev(usb); mutex_init(&x->io);
+ x->usb = usb_get_dev(usb); x->intf = intf; mutex_init(&x->io);
  x->cmd = kmalloc(512, GFP_KERNEL); x->reply = kmalloc(512, GFP_KERNEL);
  x->rx = kmalloc(RX_SIZE, GFP_KERNEL); x->tx = kmalloc(24, GFP_KERNEL);
  ret = -ENOMEM;
  if (!x->cmd || !x->reply || !x->rx || !x->tx) goto fail;
  ret = prepare_firmware(x, &cold);
  if (ret) goto fail;
- ret = init_runtime(x, cold);
+ ret = init_runtime(x, cold, true);
  if (ret) goto fail;
  for (i = 0; i < 2; i++) {
   struct net_device *net = alloc_candev(sizeof(struct xl_chan), XL_TX_WINDOW);
@@ -1572,13 +1976,16 @@ MODULE_DEVICE_TABLE(usb, xl_ids);
 /* soft_unbind: the USB core leaves the endpoints usable until disconnect()
  * returns. Without it the channel stop of rmmod or unbind never reaches the
  * device and a running channel keeps acknowledging on the bus.
+ * pre_reset and post_reset: without them the USB core unbinds the driver for
+ * every USB reset and the interfaces are registered anew.
  */
 static struct usb_driver xl_driver = {
  .name = "cancasexl", .probe = xl_probe, .disconnect = xl_disconnect, .id_table = xl_ids,
+ .pre_reset = xl_pre_reset, .post_reset = xl_post_reset,
  .soft_unbind = 1,
 };
 module_usb_driver(xl_driver);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Experimental CANcase XL SocketCAN driver");
-MODULE_VERSION("0.2.1");
+MODULE_VERSION("0.2.2");
 

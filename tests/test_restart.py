@@ -13,7 +13,7 @@ prefix = r'''
 enum can_mode { CAN_MODE_STOP, CAN_MODE_START };
 struct xl { bool dead, fault; int io; };
 struct xl_chan { struct xl *xl; bool closing, bec_valid, pending_can_error,
- diagnostic_armed, active; int berr_lock; unsigned index;
+ diagnostic_armed, active, tx_resync; int berr_lock; unsigned index, tx_restarts;
  struct { enum can_state state; } can; };
 struct net_device { struct xl_chan *priv; bool running; };
 #define netdev_priv(n) ((n)->priv)
@@ -48,8 +48,11 @@ int main(void) {
  x.dead=false; x.fault=true;
  assert(xl_set_mode(&n,CAN_MODE_START)==-ENODEV && drains==0);
  x.fault=false;
+ /* The restart begins a new count of channel restarts. */
+ c.tx_restarts=3; c.tx_resync=true;
  assert(xl_set_mode(&n,CAN_MODE_START)==0);
  assert(c.active && c.can.state==CAN_STATE_ERROR_ACTIVE && wakes==1);
+ assert(!c.tx_restarts && !c.tx_resync);
  assert(drains==1 && starts==1 && faults==0 && !c.bec_valid && opened==1);
  assert(xl_set_mode(&n,CAN_MODE_START)==-EBUSY && starts==1);
  c.active=false; c.can.state=CAN_STATE_BUS_OFF; drain_result=-EIO;

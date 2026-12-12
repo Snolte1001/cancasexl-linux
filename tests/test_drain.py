@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 source = (Path(__file__).resolve().parents[1] / 'kernel/cancasexl.c').read_text()
-function = source[source.index('static int drain('):source.index('static int worker(')]
+function = source[source.index('static int drain(struct xl *x)\n{'):source.index('static int worker(')]
 prefix = r'''
 #include <stdbool.h>
 #include <stdint.h>

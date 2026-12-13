@@ -108,6 +108,27 @@ After a restart the script first listens for one second and then sends 200 frame
 frame left in the device shows in the second step: it goes onto the bus ahead of the first new
 frame, and the driver rejects its receipt.
 
+## Raw DLC 9..15
+
+Connect the two Vector channels to each other on one terminated bus. Channels of another adapter on
+the same bus may observe: the script sets them to listen-only, so they acknowledge nothing. It sets
+all interfaces itself, sends at 500 kbit/s, leaves the interfaces DOWN and sets `cc-len8-dlc` and
+`listen-only` back to what it found:
+
+```sh
+sudo python3 tools/dlc_test.py --dut can123456_1 can123456_2 --observer can0 can1
+```
+
+| Part | Content |
+|---|---|
+| bus check | nine frames with DLC 0..8 per direction; when it fails, the other parts are left out. An observer that sees none of these frames is left out |
+| `cc-len8-dlc` | four rounds: the switch on and off on either channel. In each round both channels send 64 frames to the other one: standard and extended identifiers, data and remote frames, DLC 0..15. Per frame: the confirmation of the sender, length, `len8_dlc` and data at the receiver, length and data at every observer. Per direction: no error frame, packet and byte counters; per round: both channels error-active with error counters 0 |
+| load | both channels send 3200 frames at once (`--count`), DLC 0..15 in turn, `cc-len8-dlc on`: receipts and frames in order, at the observers too |
+
+A receiver with `cc-len8-dlc off` delivers DLC 9..15 as length 8; a sender with `cc-len8-dlc off`
+puts DLC 8 on the bus for a frame with `len8_dlc` 9..15. The confirmation of such a frame is
+compared without its `len8_dlc`.
+
 ## Channel restart and device recovery
 
 Same wiring as for the transmit window: both channels of the device on one terminated bus, no other

@@ -923,6 +923,18 @@ shown by the second channel of the same device; the driver of the observers
 has no `cc-len8-dlc` and reports length 8. Bit rates other than 500 kbit/s.
 A record with a DLC byte above 15: the device cannot be made to send one,
 the rejection is checked synthetically only (`tests/test_classic_dlc.py`).
-No synthetic test hands a frame with a DLC above 8 to `xl_xmit()`
-(`tests/test_tx_window.py` sends DLC 0..8): that path is covered by this
-device run only.
+
+Synthetic check, added after the run:
+```sh
+python3 tests/test_tx_window.py
+```
+Up to the run it sent DLC 0..8 only. It now hands frames with `len8_dlc`
+9..15 to `xl_xmit()`, data and remote frames, with and without
+`cc-len8-dlc`: the transmit record carries the raw DLC with the mode and 8
+without it, and eight data bytes. The receipt must carry the same DLC and
+the same eight bytes; the other DLC of length 8 and a changed eighth byte are
+rejected. A `len8_dlc` outside 9..15 or beside a length below 8 does not
+count. Six altered drivers fail the test and passed it before: the transmit
+record with the length, `len8_dlc` taken without the mode, the remembered
+frame without `len8_dlc`, the receipt compared with the length, no data
+comparison above DLC 8, the eighth data byte not compared.

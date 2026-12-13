@@ -4,6 +4,8 @@ Covered: xl_xmit with its completion, the receipt branch of record(), the
 transmit ring helpers, the channel stop with the queue flush, cancel_tx(),
 and bus-off and a halted channel with open frames. A receipt that does not
 fit marks the channel; the restart itself is in tests/test_recovery.py.
+Frames with a raw DLC of 9..15 (len8_dlc) go through xl_xmit and their
+receipts through record(), with and without cc-len8-dlc.
 """
 from pathlib import Path
 import re
@@ -46,9 +48,11 @@ enum { NETDEV_TX_OK = 0, NETDEV_TX_BUSY = 16 };
 #define can_cc_dlc2len(d) ((d) > 8 ? 8 : (d))
 #define READ_ONCE(v) (v)
 #define WRITE_ONCE(v, value) ((v) = (value))
+/* As in include/linux/can/length.h. */
 static u8 can_get_cc_dlc(const struct can_frame *f, u32 mode)
 {
- return (mode & CAN_CTRLMODE_CC_LEN8_DLC) && f->len == 8 && f->len8_dlc > 8 ? f->len8_dlc : f->len;
+ return (mode & CAN_CTRLMODE_CC_LEN8_DLC) && f->len == 8 && f->len8_dlc > 8 &&
+        f->len8_dlc <= CAN_MAX_RAW_DLC ? f->len8_dlc : f->len;
 }
 static void can_frame_set_cc_len(struct can_frame *f, u8 dlc, u32 mode)
 {
@@ -404,6 +408,52 @@ int main(void)
  assert(record(&x, r) == 0 && !tx_open_frames(c) && n->stats.rx_over_errors == 1 && !errors && !c->tx_resync);
  assert(by_wire[nwire - 1]->echoed == 1);
 
+ /* A raw DLC of 9..15 belongs to a frame of eight bytes (len8_dlc). With cc-len8-dlc the transmit
+  * record carries it and the receipt must carry it as well; without the mode both carry 8.
+  * Data and remote frames. */
+ for (i = 0; i < 4; i++) for (j = 9; j <= 15; j++) {
+  bool mode = i & 1, rtr = i & 2;
+  unsigned w = nwire, packets = n->stats.tx_packets, bytes = n->stats.tx_bytes, k;
+  u8 dlc = mode ? (u8)j : 8;
+  c->can.ctrlmode = mode ? CAN_CTRLMODE_CC_LEN8_DLC : 0;
+  s = frame((rtr ? CAN_RTR_FLAG : 0) | (0x500 + j), 8, (u8)(0xa0 + j)); s->frame.len8_dlc = (u8)j;
+  assert(xl_xmit(s, n) == NETDEV_TX_OK && !s->freed && nwire == w + 1);
+  by_wire[w] = s;
+  assert(get_unaligned_le16(wire[w] + 2) == (XL_TX_TAG | w % XL_TX_WINDOW));
+  assert(get_unaligned_le32(wire[w] + 10) == 0x500 + j && wire[w][14] == dlc && wire[w][15] == (rtr ? 5 : 1));
+  for (k = 0; k < 8; k++) assert(wire[w][16 + k] == (rtr ? 0 : (u8)(0xa0 + j)));
+  complete_oldest(0);
+  assert(tx_open_frames(c) == 1 && c->can.echo_skb[w % XL_TX_WINDOW] == s);
+  /* The other DLC of the same length does not fit: 8 for a raw DLC, the raw DLC for 8. */
+  memcpy(r, wire[w], 24); r[14] = mode ? 8 : (u8)j;
+  assert(record(&x, r) == 0 && errors == 1 && c->tx_resync && tx_open_frames(c) == 1 && !s->echoed);
+  c->tx_resync = false; errors = 0;
+  /* The eighth data byte of the receipt is compared. */
+  if (!rtr) {
+   memcpy(r, wire[w], 24); r[23] ^= 1;
+   assert(record(&x, r) == 0 && errors == 1 && c->tx_resync && tx_open_frames(c) == 1 && !s->echoed);
+   c->tx_resync = false; errors = 0;
+  }
+  assert(receipt(w) == 0 && !errors && !c->tx_resync && !tx_open_frames(c) && s->echoed == 1 && !s->freed);
+  assert(n->stats.tx_packets == packets + 1 && n->stats.tx_bytes == bytes + (rtr ? 0 : 8));
+ }
+ /* len8_dlc counts only as 9..15 beside a length of 8: otherwise the record carries the length. */
+ c->can.ctrlmode = CAN_CTRLMODE_CC_LEN8_DLC;
+ {
+  static const u8 odd[][2] = { {8, 0}, {8, 8}, {8, 16}, {8, 255}, {7, 9}, {4, 15}, {0, 9} };
+  for (i = 0; i < sizeof(odd) / sizeof(odd[0]); i++) {
+   unsigned w = nwire, k;
+   s = frame(0x540 + i, odd[i][0], 0x33); s->frame.len8_dlc = odd[i][1];
+   assert(xl_xmit(s, n) == NETDEV_TX_OK && !s->freed && nwire == w + 1);
+   by_wire[w] = s;
+   assert(wire[w][14] == odd[i][0] && wire[w][15] == 1);
+   for (k = 0; k < 8; k++) assert(wire[w][16 + k] == (k < (unsigned)odd[i][0] ? 0x33 : 0));
+   complete_oldest(0);
+   assert(receipt(w) == 0 && !errors && !c->tx_resync && !tx_open_frames(c) && s->echoed == 1);
+  }
+ }
+ c->can.ctrlmode = 0;
+
  /* No memory for the URB or its buffer, no echo slot: the frame is dropped, nothing leaves. */
  base = nwire; dropped = n->stats.tx_dropped;
  urb_fail = true; s = frame(0x10, 1, 1);
@@ -561,5 +611,5 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
                     '-fno-sanitize-recover=all', str(path / 'tx.c'), '-o', str(path / 'tx')], check=True)
     subprocess.run([str(path / 'tx')], check=True)
-print('PASS: transmit window, slot tags, receipts in order, rejected receipts, overrun flag, failed and refused URBs, '
-      'channel stop with flush record, cancelled frames, bus-off and halt with open frames')
+print('PASS: transmit window, slot tags, receipts in order, rejected receipts, overrun flag, raw DLC 9..15, '
+      'failed and refused URBs, channel stop with flush record, cancelled frames, bus-off and halt with open frames')

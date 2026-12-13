@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Called by install-autostart.sh after firmware validation and USB absence check.
+# Called by install-autostart.sh after firmware validation and the device check.
 set -Eeuo pipefail
 KERNEL_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 DEST=/opt/cancasexl-autostart
@@ -18,12 +18,6 @@ SOURCE="$SOURCE_ROOT/cancasexl-$VERSION"
 command -v dkms >/dev/null || die 'Install DKMS first: sudo apt install dkms.'
 [[ -f $DEST/.cancasexl-managed && ! -L $DEST ]] || die 'Run install-autostart.sh first.'
 [[ ! -d /sys/module/cancasexl ]] || die 'Unload the module before installing with DKMS.'
-for dev in /sys/bus/usb/devices/*; do
-    if [[ -f $dev/idVendor && -f $dev/idProduct ]] &&
-       [[ $(<"$dev/idVendor") == 1248 && $(<"$dev/idProduct") == 1001 ]]; then
-        die 'Unplug all CANcase XL devices before installation.'
-    fi
-done
 [[ -d /lib/modules/$(uname -r)/build ]] || die 'Matching kernel headers are missing.'
 [[ ! -L $SOURCE ]] || die 'Source directory must not be a symbolic link.'
 if [[ -e $SOURCE ]]; then

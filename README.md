@@ -28,14 +28,16 @@ Python is not required to install or run the kernel driver, just to run the test
 
 ## Installation (Ubuntu/Debian)
 
-Disconnect all CANcase XL devices before installing or updating. Other CAN adapters may remain connected.
+A CANcase XL may stay connected while installing or updating: its interfaces are removed and come back DOWN.
+Only an update from 0.1.23 or older needs all CANcase XL devices disconnected; the installer says so.
+Other CAN adapters are not affected.
 
 ```sh
 sudo apt install build-essential dkms libssl-dev linux-headers-$(uname -r) iproute2 can-utils
 sudo bash kernel/install-autostart.sh
 ```
 
-Connect the device after installation. Firmware is loaded into RAM automatically.
+Connect the device, if it is not connected yet. The module loads the firmware into the RAM of the device.
 Both channels initially remain DOWN. Find their names with:
 
 ```sh
@@ -161,11 +163,11 @@ Equivalent boolean values such as 0/N and 1/Y are accepted.
 It lists configuration source lines so additional files can be corrected manually.
 External configuration files are never automatically deleted or rewritten.
 
-After loading, the installer also checks the two actual sysfs parameter values
-and unloads the module again. A mismatch stops installation
+After loading, the installer also checks the two actual sysfs parameter values.
+A mismatch unloads the module again and stops installation
 without printing success; inspect additional modprobe files, install rules and
 kernel command-line options. Earlier installation steps may already have completed;
-resolve the conflict and rerun the installer before reconnecting devices.
+resolve the conflict and rerun the installer.
 
 The module-option checks affect installation; the runtime error policy is configured separately.
 
@@ -913,3 +915,83 @@ its limit, refused and failed restart, recovery with and without USB reset,
 failing attempts, the limit of three attempts and its window, an unplugged
 device, a reset from outside before and during a recovery; and the channel
 stop with the reading of the event endpoint before the runtime setup.
+
+## Installation with the device connected (installer, driver 0.2.2)
+
+Up to here the installer refused to run while a CANcase XL was connected. The
+condition came from the versions up to 0.1.23: a udev rule started a service
+at plug-in, the service loaded the firmware through usbfs and handed the
+device to the module. The installer replaced these parts, and only a plug-in
+started them again. From 0.2.0 the module loads the firmware itself and gives
+a device up when it is unloaded. The driver is unchanged and stays at 0.2.2;
+this change affects `kernel/install-autostart.sh` and
+`kernel/install-dkms.sh` only.
+
+### Changed behaviour
+
+- A connected CANcase XL may stay connected during installation and update.
+  The installer unloads the module, which stops running channels and removes
+  the interfaces, and loads the installed module at the end. It waits up to
+  15 seconds for the interfaces of every connected CANcase XL and says whether
+  the module has taken the device over.
+- The interfaces are new afterwards and DOWN, as after plugging in: a socket
+  bound to an old interface gets an error, bit rate and state are set again.
+  The firmware keeps running in the device; the module loads the image only
+  when it finds the boot code.
+- The module stays loaded after the installation, with or without a device.
+  Before, the installer unloaded it again.
+- An update from 0.1.23 or older needs the device unplugged as before. The
+  installer recognises such an installation by its parts (udev rule, service
+  units, system-sleep hook, loader and scripts in `/opt/cancasexl-autostart`)
+  or by a loaded module older than 0.2.0. With a device connected it stops
+  before it changes anything; with the device unplugged it updates as before.
+- A connected device that has no interfaces after the wait is reported; the
+  installation is complete then. A device of hardware version 2 is such a
+  device.
+- After loading, the installer compares the `srcversion` of the loaded module
+  with the installed one and stops when they differ.
+- An installer that stops with an error after it has unloaded the module
+  leaves a connected device without interfaces. They come back with the next
+  successful run or with `sudo modprobe cancasexl`.
+
+### Validation
+
+Hardware and host as for 0.2.2, DKMS 3.2.2, driver 0.2.2 installed and loaded,
+the device connected the whole time. The installer ran twice from the source
+tree. Both runs installed 0.2.2 again with unchanged module sources: DKMS
+skipped the build and replaced the installed module file.
+
+- Both channels UP at 500 kbit/s, each sending about 900 frames/s to the
+  other: the installer ended after 20 s without error and reported the device
+  as taken over. Both senders ended with `No such device or address`. The
+  interfaces were missing for 18 s and came back with new interface indexes,
+  DOWN. The module did not load the firmware again.
+- Module unloaded and the device reset over usbfs, which leaves it in boot
+  code without a driver: the installer ended after 19 s, the module loaded
+  the firmware once and registered the interfaces 0.2 s later.
+- After each run: a bus check between both channels passed, the loaded and
+  the installed module have the `srcversion` of the build tested for 0.2.2,
+  `cancasexl/0.2.2` is the only DKMS version, image, modprobe options and the
+  other DKMS modules are unchanged. `cancasexl-info` lists both channels. The
+  kernel log of the run contains no fault and no warning. 62 checks,
+  0 failed.
+
+One observation outside the run: the host had been started with the device
+connected 22 minutes before. A service of the host had found the USB port of
+the device silent and had switched it off for 3 s; the device enumerated
+10.7 s after the kernel start, the module loaded the firmware and registered
+the interfaces 0.9 s later. The first bus check of the run used these
+interfaces. This is one start of one host, not a test.
+
+Not covered: an update from 0.1.23 or older with the device connected (the
+refusal is checked synthetically only), an update to another module version
+with the device connected, a device of hardware version 2, more than one
+CANcase XL, other DKMS versions.
+
+A synthetic test on the `testing` branch runs the device check and the
+interface check of the installer against a directory tree in place of `/sys`,
+`/etc` and `/opt`: no device, a connected device with and without an
+installation, each part of an installation up to 0.1.23 alone, a dangling
+link, a loaded module of an old and of a current version, other USB devices,
+interfaces that come during the wait and a device that stays without
+interfaces.

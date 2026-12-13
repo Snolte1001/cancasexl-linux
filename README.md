@@ -225,7 +225,7 @@ sudo ip link set can051969_1 up
 candump -8 can051969_1
 ```
 
-Hardware validation confirmed DLC 8 and 15 reception and transmission on both channels at 500 kbit/s, with external CANalyzer comparison. With `cc-len8-dlc off`, DLC 15 is received as length 8. Additional testing was reported successful before promotion to main. This does not establish hardware coverage of every DLC, identifier type, RTR combination or bitrate.
+Hardware validation confirmed DLC 8 and 15 reception and transmission on both channels at 500 kbit/s, with external CANalyzer comparison. With `cc-len8-dlc off`, DLC 15 is received as length 8. Additional testing was reported successful before promotion to main. This does not establish hardware coverage of every DLC, identifier type, RTR combination or bitrate. DLC 0..15, both identifier types and remote frames with driver 0.2.2 at 500 kbit/s: "Raw DLC 9..15 on the device" below.
 
 Synthetic regression tests remain on the `testing` branch. No hardware logs or captures are stored in this repository.
 
@@ -995,3 +995,51 @@ installation, each part of an installation up to 0.1.23 alone, a dangling
 link, a loaded module of an old and of a current version, other USB devices,
 interfaces that come during the wait and a device that stays without
 interfaces.
+
+## Raw DLC 9..15 on the device (test tool, driver 0.2.2)
+
+The handling of Classical CAN frames with a raw DLC of 9..15 dates from
+0.1.21. Its device validation covered DLC 8 and 15 with the transmit path of
+that version: one frame on its way per channel. Since 0.2.1 up to 32 frames
+are on their way, and no device run had sent or received a DLC above 8 with
+that path. `tools/dlc_test.py` on the `testing` branch does. The driver is
+unchanged and stays at 0.2.2.
+
+### Validation
+
+One CANcaseXL (firmware 8.7.16) on kernel 6.18 on arm64, installed module
+0.2.2, both channels on one terminated bus at 500 kbit/s. Two channels of a
+VN1630A on the same bus observed in listen-only mode.
+
+- Each channel sent 64 frames to the other one: standard and extended
+  identifiers, data and remote frames, DLC 0..15. This ran four times, with
+  `cc-len8-dlc` on and off on either channel: eight exchanges.
+- Sender and receiver with `cc-len8-dlc on`: the receiver delivers DLC 9..15
+  in `len8_dlc` with length 8 and eight data bytes, a remote frame the same
+  without data.
+- Receiver with `cc-len8-dlc off`, the default: DLC 9..15 arrives as length 8
+  with `len8_dlc` 0.
+- Sender with `cc-len8-dlc off`: a frame handed over with `len8_dlc` 9..15
+  goes onto the bus with DLC 8.
+- Every frame came back to its sender as its confirmation, and both
+  observers received every frame with its length and its data.
+- Load with `cc-len8-dlc on`: both channels sent 3200 frames at once, DLC
+  0..15 in turn. All receipts and all frames arrived in order with their raw
+  DLC; both observers have both sequences complete and in order.
+- 2912 frames with a DLC above 8 were on the bus.
+- After every exchange: no error frame, both channels error-active with
+  error counters 0. The packet and byte counters of sender and receiver
+  match exactly (184 bytes in 64 frames, 18400 in 3200); `tx_dropped`,
+  `rx_dropped`, `tx_errors` and `rx_errors` did not change.
+- 124 checks, 0 failed. The kernel log of the run contains only the messages
+  of the driver for opening a channel: no rejected record, no device fault,
+  no channel restart, no recovery. `rx_over_errors` stayed 0. The bus check of
+  `tools/tx_window_test.py` on the `testing` branch passed before and after.
+
+Not covered: a sender other than the CANcase XL. The raw DLC on the bus is
+shown by the second channel of the same device; the driver of the observers
+has no `cc-len8-dlc` and reports length 8. Bit rates other than 500 kbit/s.
+A record with a DLC byte above 15: the device cannot be made to send one,
+the rejection is checked only by a synthetic test on the `testing` branch.
+No synthetic test hands a frame with a DLC above 8 to `xl_xmit()`: that path
+is covered by this device run only.
